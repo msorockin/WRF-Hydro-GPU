@@ -105,6 +105,9 @@ subroutine init_overland_gpu_cache(ix,jx,ovrt_data,q_sfcflx_x,q_sfcflx_y)
     !$omp target teams distribute parallel do collapse(2)
     do j=1,jx
         do i=1,ix
+            ! Channel cells use a fixed 5 mm retention depth.  Set it once
+            ! here instead of rewriting it on every KRT sub-step.
+            if (ov_chnet(i,j) .ge. 0) ov_retdep(i,j) = 5.0
             ogc_dh(i,j) = 0.d0
             ogc_dh_tmp(i,j) = 0.d0
             ogc_qbdry_tmp(i,j) = 0.d0
@@ -735,14 +738,13 @@ subroutine ov_rtng_gpu(ovrt_data, DT, DTRT_TER, IXRT, JXRT, q_sfcflx_x, q_sfcflx
 
     DO KRT=1,DT_FRAC
 
-        ! Channel/lake extraction is asynchronous; ordering with the rest of
-        ! the sub-step is guaranteed by the single device stream.
-        !$omp target teams distribute parallel do collapse(2) nowait
+        ! Channel/lake extraction runs synchronously; retention_depth for
+        ! channel cells was set once in init_overland_gpu_cache.
+        !$omp target teams distribute parallel do collapse(2)
         DO J=1,JXRT
             DO I=1,IXRT
 
                 IF (ov_chnet(I,J) .ge. 0) THEN
-                    ov_retdep(I,J) = 5.0
                     IF (ov_head(I,J) .GT. ov_retdep(I,J)) THEN
                         !$omp atomic update
                         ogc_acc_ch(1) = ogc_acc_ch(1) + (ov_head(I,J) - ov_retdep(I,J))
@@ -781,9 +783,7 @@ subroutine ov_rtng_gpu(ovrt_data, DT, DTRT_TER, IXRT, JXRT, q_sfcflx_x, q_sfcflx
 
     END DO
 
-    ! Single host synchronization for the whole KRT loop, immediately
-    ! before the accumulators are read back.
-    !$omp taskwait
+    ! Read back the accumulators after the synchronous KRT loop.
     !$omp target update from(ogc_acc_ch, ogc_acc_lake, ogc_qbdryt)
 
     ovrt_data%streams_and_lakes%accumulated_surface_water_to_channel = &
@@ -900,7 +900,7 @@ SUBROUTINE ROUTE_OVERLAND1(dt,                                &
     !!! Loop to route water
     !$omp target teams distribute parallel do collapse(2) &
     !$omp& private(IXX0,JYY0,index,tmp_gsize,sfx,sfx_max,sfx_c,hmax,alfax,hh,hh53,qqsfc,tmp_adjust) &
-    !$omp& if(gpu_ok) nowait
+    !$omp& if(gpu_ok)
     do j=2,YY-1
         do i=2,XX-1
             if (h(I,J).GT.retent_dep(I,J)) then
@@ -1065,7 +1065,6 @@ SUBROUTINE ROUTE_OVERLAND1(dt,                                &
 
 #ifdef MPP_LAND
     if (multi_proc) then
-        !$omp taskwait
         !$omp target update from(DH_tmp,QBDRY_tmp)
         call MPP_LAND_COM_REAL8(DH_tmp,XX,YY,1)
         call MPP_LAND_COM_REAL8(QBDRY_tmp,XX,YY,1)
@@ -1074,20 +1073,24 @@ SUBROUTINE ROUTE_OVERLAND1(dt,                                &
 #endif
 
     if (.not. multi_proc) then
-        ! np=1: combine QBDRY/DH, update H, reset work buffers in one kernel.
-        !$omp target teams distribute parallel do collapse(2) private(dh_new) if(gpu_ok) nowait
+        ! np=1: only touch cells that actually received or lost water.
+        !$omp target teams distribute parallel do collapse(2) private(dh_new) if(gpu_ok)
         do j=1,YY
             do i=1,XX
-                dh_new = DH(i,j) + DH_tmp(i,j)
-                QBDRY(i,j) = QBDRY(i,j) + QBDRY_tmp(i,j)
-                H(i,j) = H(i,j) + dh_new
-                DH(i,j) = 0.d0
-                DH_tmp(i,j) = 0.d0
-                QBDRY_tmp(i,j) = 0.d0
+                if (DH(i,j) /= 0.d0 .or. DH_tmp(i,j) /= 0.d0 .or. &
+                    QBDRY_tmp(i,j) /= 0.d0) then
+                    dh_new = DH(i,j) + DH_tmp(i,j)
+                    if (QBDRY_tmp(i,j) /= 0.d0) &
+                        QBDRY(i,j) = QBDRY(i,j) + QBDRY_tmp(i,j)
+                    H(i,j) = H(i,j) + dh_new
+                    DH(i,j) = 0.d0
+                    DH_tmp(i,j) = 0.d0
+                    QBDRY_tmp(i,j) = 0.d0
+                endif
             enddo
         enddo
     else
-        !$omp target teams distribute parallel do collapse(2) if(gpu_ok) nowait
+        !$omp target teams distribute parallel do collapse(2) if(gpu_ok)
         do j=1,YY
             do i=1,XX
                 QBDRY(i,j) = QBDRY(i,j) + QBDRY_tmp(i,j)
@@ -1096,14 +1099,13 @@ SUBROUTINE ROUTE_OVERLAND1(dt,                                &
         enddo
 
 #ifdef MPP_LAND
-        !$omp taskwait
         !$omp target update from(DH,QBDRY)
         call MPP_LAND_COM_REAL8(DH,XX,YY,99)
         call MPP_LAND_COM_REAL(QBDRY,XX,YY,99)
         !$omp target update to(DH,QBDRY)
 #endif
 
-        !$omp target teams distribute parallel do collapse(2) if(gpu_ok) nowait
+        !$omp target teams distribute parallel do collapse(2) if(gpu_ok)
         do j=1,YY
             do i=1,XX
                 H(i,j) = H(i,j) + DH(i,j)
@@ -1119,7 +1121,7 @@ SUBROUTINE ROUTE_OVERLAND1(dt,                                &
 
     if (.not. multi_proc) then
         ! np=1: directly adjust only the four boundary strips, one kernel.
-        !$omp target teams distribute parallel do private(i,j,adj) if(gpu_ok) nowait
+        !$omp target teams distribute parallel do private(i,j,adj) if(gpu_ok)
         do k=1,nedge
             if (k .le. XX) then
                 i = k
@@ -1142,7 +1144,7 @@ SUBROUTINE ROUTE_OVERLAND1(dt,                                &
         enddo
     else
         ! np>1: keep edge_adjust + halo exchange, touch only the boundary strips.
-        !$omp target teams distribute parallel do private(i,j,adj) if(gpu_ok) nowait
+        !$omp target teams distribute parallel do private(i,j,adj) if(gpu_ok)
         do k=1,nedge
             if (k .le. XX) then
                 i = k
@@ -1164,13 +1166,12 @@ SUBROUTINE ROUTE_OVERLAND1(dt,                                &
         enddo
 
 #ifdef MPP_LAND
-        !$omp taskwait
         !$omp target update from(edge_adjust)
         call MPP_LAND_COM_REAL(edge_adjust,XX,YY,99)
         !$omp target update to(edge_adjust)
 #endif
 
-        !$omp target teams distribute parallel do private(i,j,adj) if(gpu_ok) nowait
+        !$omp target teams distribute parallel do private(i,j,adj) if(gpu_ok)
         do k=1,nedge
             if (k .le. XX) then
                 i = k
@@ -1193,13 +1194,6 @@ SUBROUTINE ROUTE_OVERLAND1(dt,                                &
     endif
 
 !!! End outermost edge scrape
-
-    ! On the CPU fallback path the asynchronous host tasks must finish
-    ! before the caller reuses the arrays.  The GPU np=1 path is left
-    ! asynchronous and is synchronized once after the KRT loop.
-    if (.not. gpu_ok) then
-        !$omp taskwait
-    endif
 
     return
 
