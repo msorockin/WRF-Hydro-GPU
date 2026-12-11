@@ -209,6 +209,9 @@ endif()
 if (WRF_HYDRO_OPENMP_GPU STREQUAL "1" )
         message("-- OpenMP target GPU offload enabled")
         add_definitions(-D_OPENMP_GPU)
+        # cuCtxSetLimit (device malloc heap size) is called from the Noah-MP
+        # column kernel; link the CUDA driver API directly.
+        set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} -lcuda")
 endif()
 
 option(BUILD_CROCUS "Build Crocus" ON)

@@ -3,6 +3,7 @@ MODULE MODULE_SF_NOAHMPLSM
   IMPLICIT NONE
 
   public  :: noahmp_options
+  public  :: noahmp_sync_options
   public  :: NOAHMP_SFLX
 
   private :: ATM
@@ -156,6 +157,8 @@ MODULE MODULE_SF_NOAHMPLSM
                       ! **9 -> older model behavior (urban soil parameter adjustment
                       !        and mixed runoff adjustment depending on runoff scheme)
 
+!$omp declare target (dveg, opt_crs, opt_btr, opt_run, opt_sfc, opt_frz, opt_inf, opt_rad, opt_alb, opt_snf, opt_tbot, opt_stc, opt_rsf, opt_soil, opt_pedo, opt_crop, opt_imperv)
+
 !------------------------------------------------------------------------------------------!
 ! Physical Constants:                                                                      !
 !------------------------------------------------------------------------------------------!
@@ -182,6 +185,7 @@ MODULE MODULE_SF_NOAHMPLSM
   INTEGER, PRIVATE, PARAMETER :: NSOIL = 4
   INTEGER, PRIVATE, PARAMETER :: NSTAGE = 8
 
+!$omp declare target
   TYPE noahmp_parameters ! define a NoahMP parameters type
 
 !------------------------------------------------------------------------------------------!
@@ -341,15 +345,15 @@ MODULE MODULE_SF_NOAHMPLSM
 ! From the SOILPARM.TBL tables, as functions of soil category.
 !------------------------------------------------------------------------------------------!
      REAL :: BEXP(NSOIL)   !B parameter
-     REAL :: SMCDRY(NSOIL) !dry soil moisture threshold where direct evap from top
+     REAL :: SMCDRY(4) !dry soil moisture threshold where direct evap from top
                            !layer ends (volumetric) (not used MB: 20140718)
-     REAL :: SMCWLT(NSOIL) !wilting point soil moisture (volumetric)
-     REAL :: SMCREF(NSOIL) !reference soil moisture (field capacity) (volumetric)
-     REAL :: SMCMAX(NSOIL) !porosity, saturated value of soil moisture (volumetric)
-     REAL :: PSISAT(NSOIL) !saturated soil matric potential
-     REAL :: DKSAT(NSOIL)  !saturated soil hydraulic conductivity
-     REAL :: DWSAT(NSOIL)  !saturated soil hydraulic diffusivity
-     REAL :: QUARTZ(NSOIL) !soil quartz content
+     REAL :: SMCWLT(4) !wilting point soil moisture (volumetric)
+     REAL :: SMCREF(4) !reference soil moisture (field capacity) (volumetric)
+     REAL :: SMCMAX(4) !porosity, saturated value of soil moisture (volumetric)
+     REAL :: PSISAT(4) !saturated soil matric potential
+     REAL :: DKSAT(4)  !saturated soil hydraulic conductivity
+     REAL :: DWSAT(4)  !saturated soil hydraulic diffusivity
+     REAL :: QUARTZ(4) !soil quartz content
      REAL :: F1            !soil thermal diffusivity/conductivity coef (not used MB: 20140718)
      REAL :: AXAJ          !Xinanjiang: Tension water distribution inflection parameter [-]
      REAL :: BXAJ          !Xinanjiang: Tension water distribution shape parameter [-]
@@ -408,6 +412,7 @@ contains
                    ,SFCHEADRT                                                  & ! IN/OUT :
 #endif
                    )
+!$omp declare target
 
 ! --------------------------------------------------------------------------------------------------
 ! Initial code: Guo-Yue Niu, Oct. 2007
@@ -549,13 +554,13 @@ contains
 
 ! local
   INTEGER                                        :: IZ     !do-loop index
-  INTEGER, DIMENSION(-NSNOW+1:NSOIL)             :: IMELT  !phase change index [1-melt; 2-freeze]
+  INTEGER, DIMENSION(-3+1:4)             :: IMELT  !phase change index [1-melt; 2-freeze]
   REAL                                           :: CMC    !intercepted water (CANICE+CANLIQ) (mm)
   REAL                                           :: TAUX   !wind stress: e-w (n/m2)
   REAL                                           :: TAUY   !wind stress: n-s (n/m2)
   REAL                                           :: RHOAIR !density air (kg/m3)
 !  REAL, DIMENSION(       1:    5)                :: VOCFLX !voc fluxes [ug C m-2 h-1]
-  REAL, DIMENSION(-NSNOW+1:NSOIL)                :: DZSNSO !snow/soil layer thickness [m]
+  REAL, DIMENSION(-3+1:4)                :: DZSNSO !snow/soil layer thickness [m]
   REAL                                           :: THAIR  !potential temperature (k)
   REAL                                           :: QAIR   !specific humidity (kg/kg) (q2/(1+q2))
   REAL                                           :: EAIR   !vapor pressure air (pa)
@@ -567,14 +572,14 @@ contains
   REAL                                           :: ELAI   !leaf area index, after burying by snow
   REAL                                           :: ESAI   !stem area index, after burying by snow
   REAL                                           :: BEVAP  !soil water evaporation factor (0 - 1)
-  REAL, DIMENSION(       1:NSOIL)                :: BTRANI !Soil water transpiration factor (0 - 1)
+  REAL, DIMENSION(       1:4)                :: BTRANI !Soil water transpiration factor (0 - 1)
   REAL                                           :: BTRAN  !soil water transpiration factor (0 - 1)
   REAL                                           :: QIN    !groundwater recharge [mm/s]
   REAL                                           :: QDIS   !groundwater discharge [mm/s]
-  REAL, DIMENSION(       1:NSOIL)                :: SICE   !soil ice content (m3/m3)
-  REAL, DIMENSION(-NSNOW+1:    0)                :: SNICEV !partial volume ice of snow [m3/m3]
-  REAL, DIMENSION(-NSNOW+1:    0)                :: SNLIQV !partial volume liq of snow [m3/m3]
-  REAL, DIMENSION(-NSNOW+1:    0)                :: EPORE  !effective porosity [m3/m3]
+  REAL, DIMENSION(       1:4)                :: SICE   !soil ice content (m3/m3)
+  REAL, DIMENSION(-3+1:    0)                :: SNICEV !partial volume ice of snow [m3/m3]
+  REAL, DIMENSION(-3+1:    0)                :: SNLIQV !partial volume liq of snow [m3/m3]
+  REAL, DIMENSION(-3+1:    0)                :: EPORE  !effective porosity [m3/m3]
   REAL                                           :: TOTSC  !total soil carbon (g/m2)
   REAL                                           :: TOTLB  !total living carbon (g/m2)
   REAL                                           :: T2M    !2-meter air temperature (k)
@@ -723,8 +728,12 @@ contains
         FVEG = SHDMAX
         IF(FVEG <= 0.05) FVEG = 0.05
      ELSE
+#ifndef _OPENMP_GPU
         WRITE(*,*) "-------- FATAL CALLED IN SFLX -----------"
         CALL wrf_error_fatal("Namelist parameter DVEG unknown")
+#else
+        CONTINUE
+#endif
      ENDIF
      IF(OPT_CROP > 0 .and. CROPTYPE > 0) THEN
         FVEG = SHDMAX
@@ -830,6 +839,7 @@ contains
 
 ! water and energy balance check
 
+#ifndef _OPENMP_GPU
      CALL ERROR (parameters,SWDOWN ,FSA    ,FSR    ,FIRA   ,FSH    ,FCEV   , & !in
                  FGEV   ,FCTR   ,SSOIL  ,BEG_WB ,CANLIQ ,CANICE , & !in
                  SNEQV  ,WA     ,SMC    ,DZSNSO ,PRCP   ,ECAN   , & !in
@@ -837,6 +847,7 @@ contains
                  NSNOW  ,IST    ,ERRWAT ,ILOC   , JLOC  ,FVEG   , &
                  SAV    ,SAG    ,FSRV   ,FSRG   ,ZWT    ,PAH    , &
                  PAHV   ,PAHG   ,PAHB   )   !in ( Except ERRWAT, which is out )
+#endif
 
 ! urban - jref
     QFX = ETRAN + ECAN + EDIR
@@ -866,6 +877,7 @@ contains
                   SOLDN   ,COSZ     ,THAIR   ,QAIR    ,                    &
                   EAIR    ,RHOAIR   ,QPRECC  ,QPRECL  ,SOLAD   , SOLAI   , &
 		  SWDOWN  ,BDFALL   ,RAIN    ,SNOW    ,FP      , FPICE   ,PRCP )
+!$omp declare target
 ! --------------------------------------------------------------------------------------------------
 ! re-process atmospheric forcing
 ! ----------------------------------------------------------------------
@@ -1009,6 +1021,7 @@ contains
 
   SUBROUTINE PHENOLOGY (parameters,VEGTYP ,croptype, SNOWH  , TV     , LAT   , YEARLEN , JULIAN , & !in
                         LAI    , SAI    , TROOT  , ELAI    , ESAI   , IGS, PGS)
+!$omp declare target
 
 ! --------------------------------------------------------------------------------------------------
 ! vegetation phenology considering vegeation canopy being buries by snow and evolution in time
@@ -1126,6 +1139,7 @@ ENDIF   ! CROPTYPE == 0
                           QINTR  ,QDRIPR ,QTHROR ,QINTS  ,QDRIPS ,QTHROS , & !out
 			  PAHV   ,PAHG   ,PAHB   ,QRAIN  ,QSNOW  ,SNOWHIN, & !out
 			  FWET   ,CMC                                    )   !out
+!$omp declare target
 
 ! ------------------------ code history ------------------------------
 ! Michael Barlage: Oct 2013 - split CANWATER to calculate precip movement for
@@ -1522,6 +1536,7 @@ ENDIF   ! CROPTYPE == 0
                      FSRG   ,RSSUN  ,RSSHA  ,ALBSND  ,ALBSNI,BGAP   ,WGAP,TGV,TGB,&
                      Q1     ,Q2V    ,Q2B    ,Q2E    ,CHV  ,CHB, EMISSI,PAH  ,&
 		     SHG,SHC,SHB,EVG,EVB,GHV,GHB,IRG,IRC,IRB,TR,EVC,CHLEAF,CHUC,CHV2,CHB2 )   !out
+!$omp declare target
 !jref:end
 
 ! --------------------------------------------------------------------------------------------------
@@ -1719,13 +1734,13 @@ ENDIF   ! CROPTYPE == 0
   REAL                                              :: PARSUN !par absorbed per sunlit LAI (w/m2)
   REAL                                              :: PARSHA !par absorbed per shaded LAI (w/m2)
 
-  REAL, DIMENSION(-NSNOW+1:NSOIL)                   :: FACT   !temporary used in phase change
-  REAL, DIMENSION(-NSNOW+1:NSOIL)                   :: DF     !thermal conductivity [w/m/k]
-  REAL, DIMENSION(-NSNOW+1:NSOIL)                   :: HCPCT  !heat capacity [j/m3/k]
+  REAL, DIMENSION(-3+1:4)                   :: FACT   !temporary used in phase change
+  REAL, DIMENSION(-3+1:4)                   :: DF     !thermal conductivity [w/m/k]
+  REAL, DIMENSION(-3+1:4)                   :: HCPCT  !heat capacity [j/m3/k]
   REAL                                              :: BDSNO  !bulk density of snow (kg/m3)
   REAL                                              :: FMELT  !melting factor for snow cover frac
   REAL                                              :: GX     !temporary variable
-  REAL, DIMENSION(-NSNOW+1:NSOIL)                   :: PHI    !light through water (w/m2)
+  REAL, DIMENSION(-3+1:4)                   :: PHI    !light through water (w/m2)
 !  REAL                                              :: GAMMA  !psychrometric constant (pa/k)
   REAL                                              :: GAMMAV  !psychrometric constant (pa/k)
   REAL                                              :: GAMMAG  !psychrometric constant (pa/k)
@@ -2073,11 +2088,15 @@ ENDIF   ! CROPTYPE == 0
     FIRE = LWDN + FIRA
 
     IF(FIRE <=0.) THEN
+#ifndef _OPENMP_GPU
        WRITE(6,*) 'emitted longwave <0; skin T may be wrong due to inconsistent'
        WRITE(6,*) 'input of SHDFAC with LAI'
        WRITE(6,*) ILOC, JLOC, 'SHDFAC=',FVEG,'VAI=',VAI,'TV=',TV,'TG=',TG
        WRITE(6,*) 'LWDN=',LWDN,'FIRA=',FIRA,'SNOWH=',SNOWH
        call wrf_error_fatal("STOP in Noah-MP")
+#else
+       CONTINUE
+#endif
     END IF
 
     ! Compute a net emissivity
@@ -2138,6 +2157,7 @@ ENDIF   ! CROPTYPE == 0
                          LAT     ,Z0M     ,ZLVL    ,VEGTYP  , & !in
                          DF      ,HCPCT   ,SNICEV  ,SNLIQV  ,EPORE   , & !out
                          FACT    )                                       !out
+!$omp declare target
 ! -------------------------------------------------------------------------------------------------
   IMPLICIT NONE
 ! --------------------------------------------------------------------------------------------------
@@ -2173,9 +2193,9 @@ ENDIF   ! CROPTYPE == 0
 ! locals
 
   INTEGER :: IZ
-  REAL, DIMENSION(-NSNOW+1:    0)              :: CVSNO   !volumetric specific heat (j/m3/k)
-  REAL, DIMENSION(-NSNOW+1:    0)              :: TKSNO   !snow thermal conductivity (j/m3/k)
-  REAL, DIMENSION(       1:NSOIL)              :: SICE    !soil ice content
+  REAL, DIMENSION(-3+1:    0)              :: CVSNO   !volumetric specific heat (j/m3/k)
+  REAL, DIMENSION(-3+1:    0)              :: TKSNO   !snow thermal conductivity (j/m3/k)
+  REAL, DIMENSION(       1:4)              :: SICE    !soil ice content
 ! --------------------------------------------------------------------------------------------------
 
 ! compute snow thermal conductivity and heat capacity
@@ -2245,6 +2265,7 @@ ENDIF   ! CROPTYPE == 0
 
   SUBROUTINE CSNOW (parameters,ISNOW   ,NSNOW   ,NSOIL   ,SNICE   ,SNLIQ   ,DZSNSO  , & !in
                     TKSNO   ,CVSNO   ,SNICEV  ,SNLIQV  ,EPORE   )   !out
+!$omp declare target
 ! --------------------------------------------------------------------------------------------------
 ! Snow bulk density,volumetric capacity, and thermal conductivity
 !---------------------------------------------------------------------------------------------------
@@ -2271,7 +2292,7 @@ ENDIF   ! CROPTYPE == 0
 ! locals
 
   INTEGER :: IZ
-  REAL, DIMENSION(-NSNOW+1:    0) :: BDSNOI  !bulk density of snow(kg/m3)
+  REAL, DIMENSION(-3+1:    0) :: BDSNOI  !bulk density of snow(kg/m3)
 
 !---------------------------------------------------------------------------------------------------
 ! thermal capacity of snow
@@ -2303,6 +2324,7 @@ ENDIF   ! CROPTYPE == 0
 !== begin tdfcnd ===================================================================================
 
   SUBROUTINE TDFCND (parameters, ISOIL, DF, SMC, SH2O)
+!$omp declare target
 ! --------------------------------------------------------------------------------------------------
 ! Calculate thermal diffusivity and conductivity of the soil.
 ! Peters-Lidard approach (Peters-Lidard et al., 1998)
@@ -2422,6 +2444,7 @@ ENDIF   ! CROPTYPE == 0
                         FSUN    ,LAISUN  ,LAISHA  ,PARSUN  ,PARSHA  , & !out
                         SAV     ,SAG     ,FSR     ,FSA     ,FSRV    , &
                         FSRG    ,ALBSND  ,ALBSNI  ,BGAP    ,WGAP    )   !out
+!$omp declare target
 ! --------------------------------------------------------------------------------------------------
   IMPLICIT NONE
 ! --------------------------------------------------------------------------------------------------
@@ -2549,6 +2572,7 @@ ENDIF   ! CROPTYPE == 0
                      FABI   ,FTDD   ,FTID   ,FTII   ,FSUN   , & !out
                      FREVI  ,FREVD  ,FREGD  ,FREGI  ,BGAP   , & !out
                      WGAP   ,ALBSND ,ALBSNI )
+!$omp declare target
 
 ! --------------------------------------------------------------------------------------------------
 ! surface albedos. also fluxes (per unit incoming direct and diffuse
@@ -2731,6 +2755,7 @@ ENDIF   ! CROPTYPE == 0
                      FSR     , & !)                                       !out
                      FREVI   ,FREVD   ,FREGD   ,FREGI   ,FSRV    , &
                      FSRG) !inout
+!$omp declare target
 
 ! --------------------------------------------------------------------------------------------------
   IMPLICIT NONE
@@ -2849,6 +2874,7 @@ ENDIF   ! CROPTYPE == 0
 !== begin snow_age =================================================================================
 
   SUBROUTINE SNOW_AGE (parameters,DT,TG,SNEQVO,SNEQV,TAUSS,FAGE)
+!$omp declare target
 ! ----------------------------------------------------------------------
   IMPLICIT NONE
 ! ------------------------ code history ------------------------------------------------------------
@@ -2901,6 +2927,7 @@ ENDIF   ! CROPTYPE == 0
 !== begin snowalb_bats =============================================================================
 
   SUBROUTINE SNOWALB_BATS (parameters,NBAND,FSNO,COSZ,FAGE,ALBSND,ALBSNI)
+!$omp declare target
 ! --------------------------------------------------------------------------------------------------
   IMPLICIT NONE
 ! --------------------------------------------------------------------------------------------------
@@ -2956,6 +2983,7 @@ ENDIF   ! CROPTYPE == 0
 !== begin snowalb_class ============================================================================
 
   SUBROUTINE SNOWALB_CLASS (parameters,NBAND,QSNOW,DT,ALB,ALBOLD,ALBSND,ALBSNI,ILOC,JLOC)
+!$omp declare target
 ! ----------------------------------------------------------------------
   IMPLICIT NONE
 ! --------------------------------------------------------------------------------------------------
@@ -3012,6 +3040,7 @@ ENDIF   ! CROPTYPE == 0
                         FSNO    ,SMC     ,ALBSND  ,ALBSNI  ,COSZ    , & !in
                         TG      ,ILOC    ,JLOC    ,                   & !in
                         ALBGRD  ,ALBGRI  )                              !out
+!$omp declare target
 ! --------------------------------------------------------------------------------------------------
   IMPLICIT NONE
 ! --------------------------------------------------------------------------------------------------
@@ -3077,6 +3106,7 @@ ENDIF   ! CROPTYPE == 0
                         TAU    ,FVEG    ,IST     ,ILOC    ,JLOC   , & !in
                         FAB    ,FRE     ,FTD     ,FTI     ,GDIR   , & !)   !out
                         FREV   ,FREG    ,BGAP    ,WGAP)
+!$omp declare target
 
 ! --------------------------------------------------------------------------------------------------
 ! use two-stream approximation of Dickinson (1983) Adv Geophysics
@@ -3340,6 +3370,7 @@ ENDIF   ! CROPTYPE == 0
                        T2MV    ,PSNSUN  ,PSNSHA  ,                   & !out
                        QC      ,QSFC    ,PSFC    ,                   & !in
                        Q2V     ,CAH2    ,CHLEAF  ,CHUC    )            !inout
+!$omp declare target
 
 ! --------------------------------------------------------------------------------------------------
 ! use newton-raphson iteration to solve for vegetation (tv) and
@@ -3594,6 +3625,7 @@ ENDIF   ! CROPTYPE == 0
         UC = UR*LOG(HCAN/Z0M)/LOG(ZLVL/Z0M)
         UC = UR*LOG((HCAN-ZPD+Z0M)/Z0M)/LOG(ZLVL/Z0M)   ! MB: add ZPD v3.7
         IF((HCAN-ZPD) <= 0.) THEN
+#ifndef _OPENMP_GPU
           WRITE(message,*) "CRITICAL PROBLEM: HCAN <= ZPD"
           call wrf_message ( message )
           WRITE(message,*) 'i,j point=',ILOC, JLOC
@@ -3605,6 +3637,9 @@ ENDIF   ! CROPTYPE == 0
           write (message, *) 'SNOWH =',SNOWH
           call wrf_message ( message )
           call wrf_error_fatal ( "CRITICAL PROBLEM IN MODULE_SF_NOAHMPLSM:VEGEFLUX" )
+#else
+          CONTINUE
+#endif
         END IF
 
 ! prepare for longwave rad.
@@ -3859,6 +3894,7 @@ ENDIF   ! CROPTYPE == 0
                         GHB     ,T2MB    ,DX      ,DZ8W    ,IVGTYP  , & !out
                         QC      ,QSFC    ,PSFC    ,                   & !in
                         SFCPRS  ,Q2B     ,EHB2    )                     !in
+!$omp declare target
 
 ! --------------------------------------------------------------------------------------------------
 ! use newton-raphson iteration to solve ground (tg) temperature
@@ -3999,12 +4035,8 @@ ENDIF   ! CROPTYPE == 0
   REAL :: CH2          !Surface exchange at 2m
 
   INTEGER :: ITER    !iteration index
-  INTEGER :: NITERB  !number of iterations for surface temperature
+  INTEGER, PARAMETER :: NITERB = 5 !number of iterations for surface temperature
   REAL    :: MPE     !prevents overflow error if division by zero
-!jref:start
-!  DATA NITERB /3/
-  DATA NITERB /5/
-  SAVE NITERB
   REAL :: T, TDC     !Kelvin to degree Celsius with limit -50 to +50
   TDC(T)   = MIN( 50., MAX(-50.,(T-TFRZ)) )
 
@@ -4162,6 +4194,7 @@ ENDIF   ! CROPTYPE == 0
                    Z0H    ,FV     ,CWP    ,VEGTYP ,MPE    , & !in
                    TV     ,MOZG   ,FHG    ,ILOC   ,JLOC   , & !inout
                    RAMG   ,RAHG   ,RAWG   ,RB     )           !out
+!$omp declare target
 ! --------------------------------------------------------------------------------------------------
 ! compute under-canopy aerodynamic resistance RAG and leaf boundary layer
 ! resistance RB
@@ -4263,6 +4296,7 @@ ENDIF   ! CROPTYPE == 0
        &             MPE    ,ILOC   ,JLOC   ,                 & !in
        &             MOZ    ,MOZSGN ,FM     ,FH     ,FM2,FH2, & !inout
        &             CM     ,CH     ,FV     ,CH2     )          !out
+!$omp declare target
 ! -------------------------------------------------------------------------------------------------
 ! computing surface drag coefficient CM for momentum and CH for heat
 ! -------------------------------------------------------------------------------------------------
@@ -4323,8 +4357,12 @@ ENDIF   ! CROPTYPE == 0
     MOZOLD = MOZ
 
     IF(ZLVL <= ZPD) THEN
+#ifndef _OPENMP_GPU
        write(*,*) 'WARNING: critical problem: ZLVL <= ZPD; model stops'
        call wrf_error_fatal("STOP in Noah-MP")
+#else
+       CONTINUE
+#endif
     ENDIF
 
     TMPCM = LOG((ZLVL-ZPD) / Z0M)
@@ -4426,6 +4464,7 @@ ENDIF   ! CROPTYPE == 0
                      ZLM    ,ILOC   ,JLOC   ,         & !in
                      AKMS   ,AKHS   ,RLMO   ,WSTAR2 ,         & !in
                      USTAR  )                                   !out
+!$omp declare target
 
 ! -------------------------------------------------------------------------------------------------
 ! SUBROUTINE SFCDIF (renamed SFCDIF_off to avoid clash with Eta PBL)
@@ -4629,6 +4668,7 @@ ENDIF   ! CROPTYPE == 0
 !== begin esat =====================================================================================
 
   SUBROUTINE ESAT(T, ESW, ESI, DESW, DESI)
+!$omp declare target
 !---------------------------------------------------------------------------------------------------
 ! use polynomials to calculate saturation vapor pressure and derivative with
 ! respect to temperature: over water when t > 0 c and over ice when t <= 0 c
@@ -4685,6 +4725,7 @@ ENDIF   ! CROPTYPE == 0
                       TV      ,EI      ,EA      ,SFCTMP  ,SFCPRS  , & !in
                       O2      ,CO2     ,IGS     ,BTRAN   ,RB      , & !in
                       RS      ,PSN     )                              !out
+!$omp declare target
 ! --------------------------------------------------------------------------------------------------
   IMPLICIT NONE
 ! --------------------------------------------------------------------------------------------------
@@ -4719,10 +4760,7 @@ ENDIF   ! CROPTYPE == 0
 
 ! ------------------------ local variables ----------------------------------------------------
       INTEGER :: ITER     !iteration index
-      INTEGER :: NITER    !number of iterations
-
-      DATA NITER /3/
-      SAVE NITER
+      INTEGER, PARAMETER :: NITER = 3    !number of iterations
 
       REAL :: AB          !used in statement functions
       REAL :: BC          !used in statement functions
@@ -4816,6 +4854,7 @@ ENDIF   ! CROPTYPE == 0
 
   SUBROUTINE CANRES (parameters,PAR   ,SFCTMP,RCSOIL ,EAH   ,SFCPRS , & !in
                      RC    ,PSN   ,ILOC   ,JLOC  )           !out
+!$omp declare target
 
 ! --------------------------------------------------------------------------------------------------
 ! calculate canopy resistance which depends on incoming solar radiation,
@@ -4899,6 +4938,7 @@ ENDIF   ! CROPTYPE == 0
 !== begin calhum ===================================================================================
 
         SUBROUTINE CALHUM(parameters,SFCTMP, SFCPRS, Q2SAT, DQSDT2)
+!$omp declare target
 
         IMPLICIT NONE
 
@@ -4934,6 +4974,7 @@ ENDIF   ! CROPTYPE == 0
                       SAG     ,DT      ,SNOWH   ,DZSNSO  , & !in
                       TG      ,ILOC    ,JLOC    ,                   & !in
                       STC     )                                       !inout
+!$omp declare target
 ! --------------------------------------------------------------------------------------------------
 ! Compute snow (up to 3L) and soil (4L) temperature. Note that snow temperatures
 ! during melting season may exceed melting point (TFRZ) but later in PHASECHANGE
@@ -4971,11 +5012,11 @@ ENDIF   ! CROPTYPE == 0
 
     INTEGER                                      :: IZ
     REAL                                         :: ZBOTSNO   !ZBOT from snow surface
-    REAL, DIMENSION(-NSNOW+1:NSOIL)              :: AI, BI, CI, RHSTS
+    REAL, DIMENSION(-3+1:4)              :: AI, BI, CI, RHSTS
     REAL                                         :: EFLXB !energy influx from soil bottom (w/m2)
-    REAL, DIMENSION(-NSNOW+1:NSOIL)              :: PHI   !light through water (w/m2)
+    REAL, DIMENSION(-3+1:4)              :: PHI   !light through water (w/m2)
 
-    REAL, DIMENSION(-NSNOW+1:NSOIL) :: TBEG
+    REAL, DIMENSION(-3+1:4) :: TBEG
     REAL                            :: ERR_EST !heat storage error  (w/m2)
     REAL                            :: SSOIL2  !ground heat flux (w/m2) (for energy check)
     REAL                            :: EFLXB2  !heat flux from the bottom (w/m2) (for energy check)
@@ -5036,12 +5077,16 @@ ENDIF   ! CROPTYPE == 0
     ENDIF
 
     IF (ABS(ERR_EST) > 1.) THEN    ! W/m2
+#ifndef _OPENMP_GPU
        WRITE(message,*) 'TSNOSOI is losing(-)/gaining(+) false energy',ERR_EST,' W/m2'
        call wrf_message(trim(message))
        WRITE(message,'(i6,1x,i6,1x,i3,F18.13,5F20.12)') &
             ILOC, JLOC, IST,ERR_EST,SSOIL,SNOWH,TG,STC(ISNOW+1),EFLXB
        call wrf_message(trim(message))
        !niu      STOP
+#else
+       CONTINUE
+#endif
     END IF
 
   END SUBROUTINE TSNOSOI
@@ -5053,6 +5098,7 @@ ENDIF   ! CROPTYPE == 0
                   DF        ,HCPCT     ,SSOIL     ,PHI       , &
                   AI        ,BI        ,CI        ,RHSTS     , &
                   BOTFLX    )
+!$omp declare target
 ! ----------------------------------------------------------------------
 ! ----------------------------------------------------------------------
 ! calculate the right hand side of the time tendency term of the soil
@@ -5089,11 +5135,11 @@ ENDIF   ! CROPTYPE == 0
 ! local
 
     INTEGER                                      :: K
-    REAL, DIMENSION(-NSNOW+1:NSOIL)              :: DDZ
-    REAL, DIMENSION(-NSNOW+1:NSOIL)              :: DZ
-    REAL, DIMENSION(-NSNOW+1:NSOIL)              :: DENOM
-    REAL, DIMENSION(-NSNOW+1:NSOIL)              :: DTSDZ
-    REAL, DIMENSION(-NSNOW+1:NSOIL)              :: EFLUX
+    REAL, DIMENSION(-3+1:4)              :: DDZ
+    REAL, DIMENSION(-3+1:4)              :: DZ
+    REAL, DIMENSION(-3+1:4)              :: DENOM
+    REAL, DIMENSION(-3+1:4)              :: DTSDZ
+    REAL, DIMENSION(-3+1:4)              :: EFLUX
     REAL                                         :: TEMP1
 ! ----------------------------------------------------------------------
 
@@ -5153,6 +5199,7 @@ ENDIF   ! CROPTYPE == 0
   SUBROUTINE HSTEP (parameters,NSNOW     ,NSOIL     ,ISNOW     ,DT        ,  &
                     AI        ,BI        ,CI        ,RHSTS     ,  &
                     STC       )
+!$omp declare target
 ! ----------------------------------------------------------------------
 ! CALCULATE/UPDATE THE SOIL TEMPERATURE FIELD.
 ! ----------------------------------------------------------------------
@@ -5175,8 +5222,8 @@ ENDIF   ! CROPTYPE == 0
 
 ! local
     INTEGER                                        :: K
-    REAL, DIMENSION(-NSNOW+1:NSOIL)                :: RHSTSIN
-    REAL, DIMENSION(-NSNOW+1:NSOIL)                :: CIIN
+    REAL, DIMENSION(-3+1:4)                :: RHSTSIN
+    REAL, DIMENSION(-3+1:4)                :: CIIN
 ! ----------------------------------------------------------------------
 
     DO K = ISNOW+1,NSOIL
@@ -5208,6 +5255,7 @@ ENDIF   ! CROPTYPE == 0
 !== begin rosr12 ===================================================================================
 
   SUBROUTINE ROSR12 (P,A,B,C,D,DELTA,NTOP,NSOIL,NSNOW)
+!$omp declare target
 ! ----------------------------------------------------------------------
 ! SUBROUTINE ROSR12
 ! ----------------------------------------------------------------------
@@ -5273,6 +5321,7 @@ ENDIF   ! CROPTYPE == 0
                           STC     ,SNICE   ,SNLIQ   ,SNEQV   ,SNOWH   , & !inout
                           SMC     ,SH2O    ,                            & !inout
                           QMELT   ,IMELT   ,PONDING )                     !out
+!$omp declare target
 ! ----------------------------------------------------------------------
 ! melting/freezing of snow water and soil water
 ! ----------------------------------------------------------------------
@@ -5310,14 +5359,14 @@ ENDIF   ! CROPTYPE == 0
 ! local
 
   INTEGER                         :: J         !do loop index
-  REAL, DIMENSION(-NSNOW+1:NSOIL) :: HM        !energy residual [w/m2]
-  REAL, DIMENSION(-NSNOW+1:NSOIL) :: XM        !melting or freezing water [kg/m2]
-  REAL, DIMENSION(-NSNOW+1:NSOIL) :: WMASS0
-  REAL, DIMENSION(-NSNOW+1:NSOIL) :: WICE0
-  REAL, DIMENSION(-NSNOW+1:NSOIL) :: WLIQ0
-  REAL, DIMENSION(-NSNOW+1:NSOIL) :: MICE      !soil/snow ice mass [mm]
-  REAL, DIMENSION(-NSNOW+1:NSOIL) :: MLIQ      !soil/snow liquid water mass [mm]
-  REAL, DIMENSION(-NSNOW+1:NSOIL) :: SUPERCOOL !supercooled water in soil (kg/m2)
+  REAL, DIMENSION(-3+1:4) :: HM        !energy residual [w/m2]
+  REAL, DIMENSION(-3+1:4) :: XM        !melting or freezing water [kg/m2]
+  REAL, DIMENSION(-3+1:4) :: WMASS0
+  REAL, DIMENSION(-3+1:4) :: WICE0
+  REAL, DIMENSION(-3+1:4) :: WLIQ0
+  REAL, DIMENSION(-3+1:4) :: MICE      !soil/snow ice mass [mm]
+  REAL, DIMENSION(-3+1:4) :: MLIQ      !soil/snow liquid water mass [mm]
+  REAL, DIMENSION(-3+1:4) :: SUPERCOOL !supercooled water in soil (kg/m2)
   REAL                            :: HEATR     !energy residual or loss after melting/freezing
   REAL                            :: TEMP1     !temporary variables [kg/m2]
   REAL                            :: PROPOR
@@ -5486,6 +5535,7 @@ ENDIF   ! CROPTYPE == 0
 !== begin frh2o ====================================================================================
 
   SUBROUTINE FRH2O (parameters,ISOIL,FREE,TKELV,SMC,SH2O)
+!$omp declare target
 
 ! ----------------------------------------------------------------------
 ! SUBROUTINE FRH2O
@@ -5605,8 +5655,10 @@ ENDIF   ! CROPTYPE == 0
 ! APPLY PHYSICAL BOUNDS TO FLERCHINGER SOLUTION
 ! ----------------------------------------------------------------------
        IF (KCOUNT == 0) THEN
+#ifndef _OPENMP_GPU
           write(message, '("Flerchinger used in NEW version. Iterations=", I6)') NLOG
           call wrf_message(trim(message))
+#endif
           FK = ( ( (HFUS / (GRAV * ( - parameters%PSISAT(ISOIL))))*                    &
                ( (TKELV - TFRZ)/ TKELV))** ( -1/ BX))* parameters%SMCMAX(ISOIL)
           IF (FK < 0.02) FK = 0.02
@@ -5642,6 +5694,7 @@ ENDIF   ! CROPTYPE == 0
                         ,sfcheadrt                     &
 #endif
                     )  !out
+!$omp declare target
 ! ----------------------------------------------------------------------
 ! Code history:
 ! Initial code: Guo-Yue Niu, Oct. 2007
@@ -5734,8 +5787,8 @@ ENDIF   ! CROPTYPE == 0
   REAL                                           :: QSDEW   !soil surface dew rate [mm/s]
   REAL                                           :: QSNFRO  !snow surface frost rate[mm/s]
   REAL                                           :: QSNSUB  !snow surface sublimation rate [mm/s]
-  REAL, DIMENSION(       1:NSOIL)                :: ETRANI  !transpiration rate (mm/s) [+]
-  REAL, DIMENSION(       1:NSOIL)                :: WCND   !hydraulic conductivity (m/s)
+  REAL, DIMENSION(       1:4)                :: ETRANI  !transpiration rate (mm/s) [+]
+  REAL, DIMENSION(       1:4)                :: WCND   !hydraulic conductivity (m/s)
   REAL                                           :: QDRAIN  !soil-bottom free drainage [mm/s]
   REAL                                           :: SNOFLOW !glacier flow [mm/s]
   REAL                                           :: FCRMAX !maximum of FCR (-)
@@ -5871,6 +5924,7 @@ ENDIF   ! CROPTYPE == 0
                        CANLIQ ,CANICE ,TV     ,                 & !inout
                        CMC    ,ECAN   ,ETRAN  , & !out
                        FWET      )                           !out
+!$omp declare target
 
 ! ------------------------ code history ------------------------------
 ! canopy hydrology
@@ -6002,6 +6056,7 @@ ENDIF   ! CROPTYPE == 0
                         ISNOW  ,SNOWH  ,SNEQV  ,SNICE  ,SNLIQ  , & !inout
                         SH2O   ,SICE   ,STC    ,ZSNSO  ,DZSNSO , & !inout
                         QSNBOT ,SNOFLOW,PONDING1       ,PONDING2)  !out
+!$omp declare target
 ! ----------------------------------------------------------------------
   IMPLICIT NONE
 ! ----------------------------------------------------------------------
@@ -6133,6 +6188,7 @@ ENDIF   ! CROPTYPE == 0
                        SFCTMP ,ILOC   ,JLOC   ,                  & !in
                        ISNOW  ,SNOWH  ,DZSNSO ,STC    ,SNICE   , & !inout
                        SNLIQ  ,SNEQV  )                            !inout
+!$omp declare target
 ! ----------------------------------------------------------------------
 ! snow depth and density to account for the new snowfall.
 ! new values of snow depth & density returned.
@@ -6203,6 +6259,7 @@ ENDIF   ! CROPTYPE == 0
                       ISNOW  ,SH2O   ,STC    ,SNICE  ,SNLIQ  , & !inout
                       DZSNSO ,SICE   ,SNOWH  ,SNEQV  ,         & !inout
                       PONDING1       ,PONDING2)                  !out
+!$omp declare target
 ! ----------------------------------------------------------------------
     IMPLICIT NONE
 ! ----------------------------------------------------------------------
@@ -6237,9 +6294,7 @@ ENDIF   ! CROPTYPE == 0
     REAL    :: ZWICE                 ! total ice mass in snow
     REAL    :: ZWLIQ                 ! total liquid water in snow
 
-    REAL    :: DZMIN(3)              ! minimum of top snow layer
-!    DATA DZMIN /0.045, 0.05, 0.2/
-    DATA DZMIN /0.025, 0.025, 0.1/  ! MB: change limit
+    REAL, PARAMETER :: DZMIN(3) = (/0.025, 0.025, 0.1/) ! minimum of top snow layer
 !-----------------------------------------------------------------------
 
        ISNOW_OLD = ISNOW
@@ -6389,6 +6444,7 @@ ENDIF   ! CROPTYPE == 0
 
   SUBROUTINE DIVIDE (parameters,NSNOW  ,NSOIL  ,                         & !in
                      ISNOW  ,STC    ,SNICE  ,SNLIQ  ,DZSNSO  )  !inout
+!$omp declare target
 ! ----------------------------------------------------------------------
     IMPLICIT NONE
 ! ----------------------------------------------------------------------
@@ -6411,10 +6467,10 @@ ENDIF   ! CROPTYPE == 0
     INTEGER                                        :: J     !indices
     INTEGER                                        :: MSNO  !number of layer (top) to MSNO (bot)
     REAL                                           :: DRR   !thickness of the combined [m]
-    REAL, DIMENSION(       1:NSNOW)                :: DZ    !snow layer thickness [m]
-    REAL, DIMENSION(       1:NSNOW)                :: SWICE !partial volume of ice [m3/m3]
-    REAL, DIMENSION(       1:NSNOW)                :: SWLIQ !partial volume of liquid water [m3/m3]
-    REAL, DIMENSION(       1:NSNOW)                :: TSNO  !node temperature [k]
+    REAL, DIMENSION(       1:3)                :: DZ    !snow layer thickness [m]
+    REAL, DIMENSION(       1:3)                :: SWICE !partial volume of ice [m3/m3]
+    REAL, DIMENSION(       1:3)                :: SWLIQ !partial volume of liquid water [m3/m3]
+    REAL, DIMENSION(       1:3)                :: TSNO  !node temperature [k]
     REAL                                           :: ZWICE !temporary
     REAL                                           :: ZWLIQ !temporary
     REAL                                           :: PROPOR!temporary
@@ -6516,6 +6572,7 @@ ENDIF   ! CROPTYPE == 0
 !== begin combo ====================================================================================
 
   SUBROUTINE COMBO(parameters,DZ,  WLIQ,  WICE, T, DZ2, WLIQ2, WICE2, T2)
+!$omp declare target
 ! ----------------------------------------------------------------------
     IMPLICIT NONE
 ! ----------------------------------------------------------------------
@@ -6572,6 +6629,7 @@ ENDIF   ! CROPTYPE == 0
   SUBROUTINE COMPACT (parameters,NSNOW  ,NSOIL  ,DT     ,STC    ,SNICE  , & !in
                       SNLIQ  ,ZSOIL  ,IMELT  ,FICEOLD,ILOC   , JLOC , & !in
                       ISNOW  ,DZSNSO ,ZSNSO )                    !inout
+!$omp declare target
 ! ----------------------------------------------------------------------
   IMPLICIT NONE
 ! ----------------------------------------------------------------------
@@ -6612,7 +6670,7 @@ ENDIF   ! CROPTYPE == 0
    REAL :: VOID   !void (1 - SNICE - SNLIQ)
    REAL :: WX     !water mass (ice + liquid) [kg/m2]
    REAL :: BI     !partial density of ice [kg/m3]
-   REAL, DIMENSION(-NSNOW+1:0) :: FICE   !fraction of ice at current time step
+   REAL, DIMENSION(-3+1:0) :: FICE   !fraction of ice at current time step
 
    INTEGER  :: J
 
@@ -6680,6 +6738,7 @@ ENDIF   ! CROPTYPE == 0
                       ISNOW  ,DZSNSO ,SNOWH  ,SNEQV  ,SNICE  , & !inout
                       SNLIQ  ,SH2O   ,SICE   ,STC    ,         & !inout
                       QSNBOT ,PONDING1       ,PONDING2)          !out
+!$omp declare target
 ! ----------------------------------------------------------------------
 ! Renew the mass of ice lens (SNICE) and liquid (SNLIQ) of the
 ! surface snow layer resulting from sublimation (frost) / evaporation (dew)
@@ -6720,9 +6779,9 @@ ENDIF   ! CROPTYPE == 0
    REAL                        :: QIN       !water flow into the element (mm/s)
    REAL                        :: QOUT      !water flow out of the element (mm/s)
    REAL                        :: WGDIF     !ice mass after minus sublimation
-   REAL, DIMENSION(-NSNOW+1:0) :: VOL_LIQ   !partial volume of liquid water in layer
-   REAL, DIMENSION(-NSNOW+1:0) :: VOL_ICE   !partial volume of ice lens in layer
-   REAL, DIMENSION(-NSNOW+1:0) :: EPORE     !effective porosity = porosity - VOL_ICE
+   REAL, DIMENSION(-3+1:0) :: VOL_LIQ   !partial volume of liquid water in layer
+   REAL, DIMENSION(-3+1:0) :: VOL_ICE   !partial volume of ice lens in layer
+   REAL, DIMENSION(-3+1:0) :: EPORE     !effective porosity = porosity - VOL_ICE
    REAL :: PROPOR, TEMP
    REAL :: PONDING1, PONDING2
    REAL, PARAMETER :: max_liq_mass_fraction = 0.4
@@ -6829,6 +6888,7 @@ ENDIF   ! CROPTYPE == 0
                         SH2O   ,SMC    ,ZWT    ,VEGTYP ,& !inout
                         SMCWTD, DEEPRECH                       ,& !inout
                         RUNSRF ,QDRAIN ,RUNSUB ,WCND   ,FCRMAX )   !out
+!$omp declare target
 
 ! ----------------------------------------------------------------------
 ! calculate surface runoff and soil moisture.
@@ -6870,10 +6930,10 @@ ENDIF   ! CROPTYPE == 0
   INTEGER                                 :: K,IZ   !do-loop index
   INTEGER                                 :: ITER   !iteration index
   REAl                                    :: DTFINE !fine time step (s)
-  REAL, DIMENSION(1:NSOIL)                :: RHSTT  !right-hand side term of the matrix
-  REAL, DIMENSION(1:NSOIL)                :: AI     !left-hand side term
-  REAL, DIMENSION(1:NSOIL)                :: BI     !left-hand side term
-  REAL, DIMENSION(1:NSOIL)                :: CI     !left-hand side term
+  REAL, DIMENSION(1:4)                :: RHSTT  !right-hand side term of the matrix
+  REAL, DIMENSION(1:4)                :: AI     !left-hand side term
+  REAL, DIMENSION(1:4)                :: BI     !left-hand side term
+  REAL, DIMENSION(1:4)                :: CI     !left-hand side term
 
   REAL                                    :: FFF    !runoff decay factor (m-1)
   REAL                                    :: RSBMX  !baseflow coefficient [mm/s]
@@ -6886,13 +6946,13 @@ ENDIF   ! CROPTYPE == 0
   REAL                                    :: WTSUB  !sum of WCND(K)*DZSNSO(K)
   REAL                                    :: MH2O   !water mass removal (mm)
   REAL                                    :: FSAT   !fractional saturated area (-)
-  REAL, DIMENSION(1:NSOIL)                :: MLIQ   !
+  REAL, DIMENSION(1:4)                :: MLIQ   !
   REAL                                    :: XS     !
   REAL                                    :: WATMIN !
   REAL                                    :: QDRAIN_SAVE !
   REAL                                    :: RUNSRF_SAVE !
   REAL                                    :: EPORE  !effective porosity [m3/m3]
-  REAL, DIMENSION(1:NSOIL)                :: FCR    !impermeable fraction due to frozen soil
+  REAL, DIMENSION(1:4)                :: FCR    !impermeable fraction due to frozen soil
   INTEGER                                 :: NITER  !iteration times soil moisture (-)
   REAL                                    :: SMCTOT !2-m averaged soil moisture (m3/m3)
   REAL                                    :: DZTOT  !2-m soil depth (m)
@@ -7124,6 +7184,7 @@ ENDIF   ! CROPTYPE == 0
 !== begin zwteq ====================================================================================
 
   SUBROUTINE ZWTEQ (parameters,NSOIL  ,NSNOW  ,ZSOIL  ,DZSNSO ,SH2O   ,ZWT)
+!$omp declare target
 ! ----------------------------------------------------------------------
 ! calculate equilibrium water table depth (Niu et al., 2005)
 ! ----------------------------------------------------------------------
@@ -7182,6 +7243,7 @@ ENDIF   ! CROPTYPE == 0
   SUBROUTINE INFIL (parameters,NSOIL  ,DT     ,ZSOIL  ,SH2O   ,SICE   , & !in
                     SICEMAX,QINSUR ,                         & !in
                     PDDUM  ,RUNSRF )                           !out
+!$omp declare target
 ! --------------------------------------------------------------------------------
 ! compute inflitration rate at soil surface and surface runoff
 ! --------------------------------------------------------------------------------
@@ -7214,7 +7276,7 @@ ENDIF   ! CROPTYPE == 0
   REAL                     :: WCND
   REAL                     :: SMCAV
   REAL                     :: INFMAX
-  REAL, DIMENSION(1:NSOIL) :: DMAX
+  REAL, DIMENSION(1:4) :: DMAX
   INTEGER, PARAMETER       :: CVFRZ = 3
   REAL                     :: imperv_eff   !effective imperviousness
 ! --------------------------------------------------------------------------------
@@ -7297,6 +7359,7 @@ ENDIF   ! CROPTYPE == 0
                   SICEMAX,FCRMAX ,ILOC   ,JLOC   ,SMCWTD ,         & !in
                   RHSTT  ,AI     ,BI     ,CI     ,QDRAIN , & !out
                   WCND   )                                   !out
+!$omp declare target
 ! ----------------------------------------------------------------------
 ! calculate the right hand side of the time tendency term of the soil
 ! water diffusion equation.  also to compute ( prepare ) the matrix
@@ -7334,12 +7397,12 @@ ENDIF   ! CROPTYPE == 0
 
 ! local
     INTEGER                               :: K
-    REAL, DIMENSION(1:NSOIL)              :: DDZ
-    REAL, DIMENSION(1:NSOIL)              :: DENOM
-    REAL, DIMENSION(1:NSOIL)              :: DSMDZ
-    REAL, DIMENSION(1:NSOIL)              :: WFLUX
-    REAL, DIMENSION(1:NSOIL)              :: WDF
-    REAL, DIMENSION(1:NSOIL)              :: SMX
+    REAL, DIMENSION(1:4)              :: DDZ
+    REAL, DIMENSION(1:4)              :: DENOM
+    REAL, DIMENSION(1:4)              :: DSMDZ
+    REAL, DIMENSION(1:4)              :: WFLUX
+    REAL, DIMENSION(1:4)              :: WDF
+    REAL, DIMENSION(1:4)              :: SMX
     REAL                                  :: TEMP1
     REAL                                  :: SMXWTD !soil moisture between bottom of the soil and water table
     REAL                                  :: SMXBOT  !soil moisture below bottom to calculate flux
@@ -7430,6 +7493,7 @@ ENDIF   ! CROPTYPE == 0
                     SH2O   ,SMC    ,AI     ,BI     ,CI     , & !inout
                     RHSTT  ,SMCWTD ,QDRAIN ,DEEPRECH,                                 & !inout
                     WPLUS, WMINUS  )                                   !out
+!$omp declare target
 
 ! ----------------------------------------------------------------------
 ! calculate/update soil moisture content values
@@ -7466,8 +7530,8 @@ ENDIF   ! CROPTYPE == 0
 
 !local
     INTEGER                                 :: K
-    REAL, DIMENSION(1:NSOIL)                :: RHSTTIN
-    REAL, DIMENSION(1:NSOIL)                :: CIIN
+    REAL, DIMENSION(1:4)                :: RHSTTIN
+    REAL, DIMENSION(1:4)                :: CIIN
     REAL                                    :: STOT
     REAL                                    :: EPORE
     REAL                                    :: WATMIN  !minimum water content (m/m)
@@ -7582,6 +7646,7 @@ ENDIF   ! CROPTYPE == 0
 
 !== begin xinanjiag=================================================================================
   SUBROUTINE COMPUTE_XAJ_SURFRUNOFF(parameters,DT,FCR,NSOIL,SMC,ZSOIL,QINSUR,RUNSRF,PDDUM)
+!$omp declare target
 ! ----------------------------------------------------------------------
 ! Calculate the saturated area and runoff based on Xinanjiag runoff scheme.
 ! Reference: Knoben, W. J., Freer, J. E., Fowler, K. J., Peel, M. C., & Woods, R. A. (2019).
@@ -7659,6 +7724,7 @@ ENDIF   ! CROPTYPE == 0
 !== begin wdfcnd1 ==================================================================================
 
   SUBROUTINE WDFCND1 (parameters,WDF,WCND,SMC,FCR,ISOIL)
+!$omp declare target
 ! ----------------------------------------------------------------------
 ! calculate soil water diffusivity and soil hydraulic conductivity.
 ! ----------------------------------------------------------------------
@@ -7698,6 +7764,7 @@ ENDIF   ! CROPTYPE == 0
 !== begin wdfcnd2 ==================================================================================
 
   SUBROUTINE WDFCND2 (parameters,WDF,WCND,SMC,SICE,ISOIL)
+!$omp declare target
 ! ----------------------------------------------------------------------
 ! calculate soil water diffusivity and soil hydraulic conductivity.
 ! ----------------------------------------------------------------------
@@ -7745,6 +7812,7 @@ ENDIF   ! CROPTYPE == 0
                          STC    ,WCND   ,FCRMAX ,ILOC   ,JLOC   , & !in
                          SH2O   ,ZWT    ,WA     ,WT     ,         & !inout
                          QIN    ,QDIS   )                           !out
+!$omp declare target
 ! ----------------------------------------------------------------------
   IMPLICIT NONE
 ! ----------------------------------------------------------------------
@@ -7776,12 +7844,12 @@ ENDIF   ! CROPTYPE == 0
   REAL                                        :: RSBMX !baseflow coefficient [mm/s]
   INTEGER                                     :: IZ    !do-loop index
   INTEGER                                     :: IWT   !layer index above water table layer
-  REAL,  DIMENSION(    1:NSOIL)               :: DZMM  !layer thickness [mm]
-  REAL,  DIMENSION(    1:NSOIL)               :: ZNODE !node depth [m]
-  REAL,  DIMENSION(    1:NSOIL)               :: MLIQ  !liquid water mass [kg/m2 or mm]
-  REAL,  DIMENSION(    1:NSOIL)               :: EPORE !effective porosity [-]
-  REAL,  DIMENSION(    1:NSOIL)               :: HK    !hydraulic conductivity [mm/s]
-  REAL,  DIMENSION(    1:NSOIL)               :: SMC   !total soil water  content [m3/m3]
+  REAL,  DIMENSION(    1:4)               :: DZMM  !layer thickness [mm]
+  REAL,  DIMENSION(    1:4)               :: ZNODE !node depth [m]
+  REAL,  DIMENSION(    1:4)               :: MLIQ  !liquid water mass [kg/m2 or mm]
+  REAL,  DIMENSION(    1:4)               :: EPORE !effective porosity [-]
+  REAL,  DIMENSION(    1:4)               :: HK    !hydraulic conductivity [mm/s]
+  REAL,  DIMENSION(    1:4)               :: SMC   !total soil water  content [m3/m3]
   REAL(KIND=8)                                :: S_NODE!degree of saturation of IWT layer
   REAL                                        :: DZSUM !cumulative depth above water table [m]
   REAL                                        :: SMPFZ !matric potential (frozen effects) [mm]
@@ -7931,6 +7999,7 @@ ENDIF   ! CROPTYPE == 0
   SUBROUTINE SHALLOWWATERTABLE (parameters,NSNOW  ,NSOIL  ,ZSOIL, DT    , & !in
                          DZSNSO ,SMCEQ ,ILOC   ,JLOC         , & !in
                          SMC    ,WTD   ,SMCWTD ,RECH, QDRAIN  )  !inout
+!$omp declare target
 ! ----------------------------------------------------------------------
 !Diagnoses water table depth and computes recharge when the water table is within the resolved soil layers,
 !according to the Miguez-Macho&Fan scheme
@@ -7961,7 +8030,7 @@ ENDIF   ! CROPTYPE == 0
   REAL                                        :: WTDOLD
   REAL                                        :: DZUP
   REAL                                        :: SMCEQDEEP
-  REAL,  DIMENSION(       0:NSOIL)            :: ZSOIL0
+  REAL,  DIMENSION(       0:4)            :: ZSOIL0
 ! -------------------------------------------------------------
 
 
@@ -8078,6 +8147,7 @@ END  SUBROUTINE SHALLOWWATERTABLE
                      LFMASS ,RTMASS ,STMASS ,WOOD   ,STBLCP ,FASTCP , & !inout
                      GPP    ,NPP    ,NEE    ,AUTORS ,HETERS ,TOTSC  , & !out
                      TOTLB  ,XLAI   ,XSAI   )                   !out
+!$omp declare target
 ! ------------------------------------------------------------------------------------------
       IMPLICIT NONE
 ! ------------------------------------------------------------------------------------------
@@ -8192,6 +8262,7 @@ END  SUBROUTINE SHALLOWWATERTABLE
                       FASTCP ,STBLCP ,WOOD   ,                 & !inout
                       GPP    ,NPP    ,NEE    ,AUTORS ,HETERS , & !out
                       TOTSC  ,TOTLB  )                           !out
+!$omp declare target
 ! -----------------------------------------------------------------------------------------
 ! The original code is from RE Dickinson et al.(1998), modifed by Guo-Yue Niu, 2004
 ! -----------------------------------------------------------------------------------------
@@ -8462,6 +8533,7 @@ END  SUBROUTINE SHALLOWWATERTABLE
                             LFMASS ,RTMASS ,STMASS ,WOOD   ,STBLCP ,FASTCP ,GRAIN  , & !inout
 			    XLAI   ,XSAI   ,GDD    ,                                 & !inout
                             GPP    ,NPP    ,NEE    ,AUTORS ,HETERS ,TOTSC  ,TOTLB, PGS    ) !out
+!$omp declare target
 ! ------------------------------------------------------------------------------------------
 ! Initial crop version created by Xing Liu
 ! Initial crop version added by Barlage v3.8
@@ -8581,6 +8653,7 @@ END  SUBROUTINE SHALLOWWATERTABLE
                            FASTCP ,STBLCP ,WOOD   ,GRAIN  ,GDD,                     & !inout
                            GPP    ,NPP    ,NEE    ,AUTORS ,HETERS ,                 & !out
                            TOTSC  ,TOTLB  )                                           !out
+!$omp declare target
 ! -----------------------------------------------------------------------------------------
 ! The original code from RE Dickinson et al.(1998) and Guo-Yue Niu(2004),
 ! modified by Xing Liu, 2014.
@@ -8859,6 +8932,7 @@ END SUBROUTINE CO2FLUX_CROP
                           T2M ,   DT, JULIAN,                 & !in
                           GDD ,                               & !inout
                           IPA,   IHA,     PGS)                  !out
+!$omp declare target
 !===================================================================================================
 
 ! input
@@ -8955,6 +9029,7 @@ END SUBROUTINE GROWING_GDD
 SUBROUTINE PSN_CROP ( parameters,       & !in
                       SOLDN, XLAI,T2M,  & !in
                       PSNCROP        )    !out
+!$omp declare target
 !===================================================================================================
 
 ! input
@@ -9180,6 +9255,27 @@ END SUBROUTINE PSN_CROP
   opt_imperv = iopt_imperv
 
   end subroutine noahmp_options
+
+!== begin noahmp_sync_options ======================================================================
+
+!  Push the Noah-MP namelist options (set on the host by NOAHMP_OPTIONS)
+!  to the device copies.  This routine lives in this module so that the
+!  option names are unambiguous (module_sf_noahmp_glacier defines globals
+!  with the same names).
+
+  subroutine noahmp_sync_options()
+
+  implicit none
+
+#ifndef _OPENMP_GPU
+  continue
+#else
+!$omp target update to(dveg,opt_crs,opt_btr,opt_run,opt_sfc,opt_frz,opt_inf, &
+!$omp& opt_rad,opt_alb,opt_snf,opt_tbot,opt_stc,opt_rsf,opt_soil,opt_pedo, &
+!$omp& opt_crop,opt_imperv)
+#endif
+
+  end subroutine noahmp_sync_options
 
 END MODULE MODULE_SF_NOAHMPLSM
 
@@ -9426,6 +9522,36 @@ MODULE NOAHMP_TABLES
     REAL :: sr2006_smcmax_a             ! sand adjustment
     REAL :: sr2006_smcmax_b             ! constant adjustment
 
+!$omp declare target (ISURBAN_TABLE, ISWATER_TABLE, ISBARREN_TABLE, ISICE_TABLE, ISCROP_TABLE, &
+!$omp& EBLFOREST_TABLE, NATURAL_TABLE, LOW_DENSITY_RESIDENTIAL_TABLE, HIGH_DENSITY_RESIDENTIAL_TABLE, &
+!$omp& HIGH_INTENSITY_INDUSTRIAL_TABLE, CH2OP_TABLE, DLEAF_TABLE, Z0MVT_TABLE, HVT_TABLE, HVB_TABLE, &
+!$omp& DEN_TABLE, RC_TABLE, MFSNO_TABLE, SAIM_TABLE, LAIM_TABLE, SLA_TABLE, DILEFC_TABLE, DILEFW_TABLE, &
+!$omp& FRAGR_TABLE, LTOVRC_TABLE, C3PSN_TABLE, KC25_TABLE, AKC_TABLE, KO25_TABLE, AKO_TABLE, VCMX25_TABLE, &
+!$omp& AVCMX_TABLE, BP_TABLE, MP_TABLE, QE25_TABLE, AQE_TABLE, RMF25_TABLE, RMS25_TABLE, RMR25_TABLE, &
+!$omp& ARM_TABLE, FOLNMX_TABLE, TMIN_TABLE, XL_TABLE, RHOL_TABLE, RHOS_TABLE, TAUL_TABLE, TAUS_TABLE, &
+!$omp& MRP_TABLE, CWPVT_TABLE, WRRAT_TABLE, WDPOOL_TABLE, TDLEF_TABLE, NROOT_TABLE, RGL_TABLE, RS_TABLE, &
+!$omp& HS_TABLE, TOPT_TABLE, RSMAX_TABLE, SLCATS, BEXP_TABLE, SMCDRY_TABLE, F1_TABLE, SMCMAX_TABLE, &
+!$omp& SMCREF_TABLE, PSISAT_TABLE, DKSAT_TABLE, DWSAT_TABLE, SMCWLT_TABLE, QUARTZ_TABLE, AXAJ_TABLE, &
+!$omp& BXAJ_TABLE, XXAJ_TABLE, SLOPE_TABLE, CSOIL_TABLE, REFDK_TABLE, REFKDT_TABLE, FRZK_TABLE, ZBOT_TABLE, &
+!$omp& CZIL_TABLE, ALBSAT_TABLE, ALBDRY_TABLE, ALBICE_TABLE, ALBLAK_TABLE, OMEGAS_TABLE, BETADS_TABLE, &
+!$omp& BETAIS_TABLE, EG_TABLE, CO2_TABLE, O2_TABLE, TIMEAN_TABLE, FSATMX_TABLE, Z0SNO_TABLE, SSI_TABLE, &
+!$omp& SNOW_RET_FAC_TABLE, SWEMX_TABLE, TAU0_TABLE, GRAIN_GROWTH_TABLE, EXTRA_GROWTH_TABLE, DIRT_SOOT_TABLE, &
+!$omp& BATS_COSZ_TABLE, BATS_VIS_NEW_TABLE, BATS_NIR_NEW_TABLE, BATS_VIS_AGE_TABLE, BATS_NIR_AGE_TABLE, &
+!$omp& BATS_VIS_DIR_TABLE, BATS_NIR_DIR_TABLE, RSURF_SNOW_TABLE, RSURF_EXP_TABLE, IMPERV_URBAN_TABLE, &
+!$omp& SCAMAX_TABLE, SWE_LIMIT_TABLE, DEFAULT_CROP_TABLE, PLTDAY_TABLE, HSDAY_TABLE, PLANTPOP_TABLE, &
+!$omp& IRRI_TABLE, GDDTBASE_TABLE, GDDTCUT_TABLE, GDDS1_TABLE, GDDS2_TABLE, GDDS3_TABLE, GDDS4_TABLE, &
+!$omp& GDDS5_TABLE, C3C4_TABLE, AREF_TABLE, PSNRF_TABLE, I2PAR_TABLE, TASSIM0_TABLE, TASSIM1_TABLE, &
+!$omp& TASSIM2_TABLE, K_TABLE, EPSI_TABLE, Q10MR_TABLE, FOLN_MX_TABLE, LEFREEZ_TABLE, DILE_FC_TABLE, &
+!$omp& DILE_FW_TABLE, FRA_GR_TABLE, LF_OVRC_TABLE, ST_OVRC_TABLE, RT_OVRC_TABLE, LFMR25_TABLE, STMR25_TABLE, &
+!$omp& RTMR25_TABLE, GRAINMR25_TABLE, LFPT_TABLE, STPT_TABLE, RTPT_TABLE, GRAINPT_TABLE, BIO2LAI_TABLE, &
+!$omp& sr2006_theta_1500t_a, sr2006_theta_1500t_b, sr2006_theta_1500t_c, sr2006_theta_1500t_d, &
+!$omp& sr2006_theta_1500t_e, sr2006_theta_1500t_f, sr2006_theta_1500t_g, sr2006_theta_1500_a, &
+!$omp& sr2006_theta_1500_b, sr2006_theta_33t_a, sr2006_theta_33t_b, sr2006_theta_33t_c, sr2006_theta_33t_d, &
+!$omp& sr2006_theta_33t_e, sr2006_theta_33t_f, sr2006_theta_33t_g, sr2006_theta_33_a, sr2006_theta_33_b, &
+!$omp& sr2006_theta_33_c, sr2006_theta_s33t_a, sr2006_theta_s33t_b, sr2006_theta_s33t_c, sr2006_theta_s33t_d, &
+!$omp& sr2006_theta_s33t_e, sr2006_theta_s33t_f, sr2006_theta_s33t_g, sr2006_theta_s33_a, sr2006_theta_s33_b, &
+!$omp& sr2006_psi_et_a, sr2006_psi_et_b, sr2006_psi_et_c, sr2006_psi_et_d, sr2006_psi_et_e, sr2006_psi_et_f, &
+!$omp& sr2006_psi_et_g, sr2006_psi_e_a, sr2006_psi_e_b, sr2006_psi_e_c, sr2006_smcmax_a, sr2006_smcmax_b)
 CONTAINS
 
   subroutine read_mp_veg_parameters(DATASET_IDENTIFIER)

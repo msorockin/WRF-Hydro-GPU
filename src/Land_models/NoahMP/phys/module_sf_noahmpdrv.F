@@ -7,6 +7,27 @@ MODULE module_sf_noahmpdrv
 !-------------------------------
 
 !
+#ifdef _OPENMP_GPU
+  USE ISO_C_BINDING, ONLY : C_INT, C_SIZE_T
+#endif
+
+!----------------------------------------------------------------
+! Minimal CUDA driver interface used to enlarge the device-side
+! malloc heap (variable-length automatic arrays in Noah-MP device
+! routines are allocated with device malloc by nvfortran).
+!----------------------------------------------------------------
+#ifdef _OPENMP_GPU
+  INTERFACE
+     INTEGER(C_INT) FUNCTION cuCtxSetLimit(limit, value) BIND(C, NAME='cuCtxSetLimit')
+       IMPORT :: C_INT, C_SIZE_T
+       INTEGER(C_INT),  VALUE :: limit
+       INTEGER(C_SIZE_T), VALUE :: value
+     END FUNCTION cuCtxSetLimit
+  END INTERFACE
+
+  LOGICAL, SAVE :: noahmp_gpu_heap_set = .FALSE.
+#endif
+
 CONTAINS
 !
   SUBROUTINE noahmplsm(ITIMESTEP,        YR,   JULIAN,   COSZIN,   XLATIN,  & ! IN : Time/Space-related
@@ -468,6 +489,10 @@ CONTAINS
     INTEGER                             :: ICE
     INTEGER                             :: SLOPETYP
     LOGICAL                             :: IPRINT
+#ifdef _OPENMP_GPU
+    LOGICAL                             :: gpu_ok   ! GPU branch eligible (no Crocus / land ice)
+    INTEGER                             :: ierr_cuda
+#endif
 
     INTEGER                             :: SOILCOLOR    ! soil color index
     INTEGER                             :: IST          ! surface type 1-soil; 2-lake
@@ -614,6 +639,9 @@ CONTAINS
     CALL NOAHMP_OPTIONS(IDVEG  ,IOPT_CRS  ,IOPT_BTR  ,IOPT_RUN  ,IOPT_SFC  ,IOPT_FRZ , &
                      IOPT_INF  ,IOPT_RAD  ,IOPT_ALB  ,IOPT_SNF  ,IOPT_TBOT, IOPT_STC , &
 		     IOPT_RSF  ,IOPT_SOIL ,IOPT_PEDO ,IOPT_CROP, IOPT_IMPERV )
+#ifdef _OPENMP_GPU
+    CALL NOAHMP_SYNC_OPTIONS()
+#endif
 
     IPRINT    =  .false.                     ! debug printout
 
@@ -633,11 +661,16 @@ CONTAINS
        ZSOIL(K) = -DZS(K) + ZSOIL(K-1)
     END DO
 
-    JLOOP : DO J=jts,jte
-       IF(ITIMESTEP == 1)THEN
-          DO I=its,ite
+    !------------------------------------------------------------
+    ! One-time ocean / sea-ice initial state (column independent)
+    !------------------------------------------------------------
+    IF (ITIMESTEP == 1) THEN
+       DO J = jts,jte
+          DO I = its,ite
              IF((XLAND(I,J)-1.5) >= 0.) THEN    ! Open water case
+#ifndef _OPENMP_GPU
                 IF(XICE(I,J) == 1. .AND. IPRINT) PRINT *,' sea-ice at water point, I=',I,'J=',J
+#endif
                 SMSTAV(I,J) = 1.0
                 SMSTOT(I,J) = 1.0
                 DO K = 1, NSOIL
@@ -654,868 +687,298 @@ CONTAINS
                 ENDIF
              ENDIF
           ENDDO
-       ENDIF                                                               ! end of initialization over ocean
+       ENDDO
+    ENDIF                                                               ! end of initialization over ocean
 
+#ifdef _OPENMP_GPU
+    ! GPU path is used only for the standard Noah-MP column physics:
+    ! no Crocus and no land-ice (ISICE_TABLE) columns.  Otherwise the
+    ! original host loop below is used as a fallback.
+    gpu_ok = (crocus_opt == 0)
+    IF (gpu_ok) THEN
+       JSCAN: DO J = jts,jte
+          DO I = its,ite
+             IF (IVGTYP(I,J) == ISICE_TABLE) THEN
+                gpu_ok = .false.
+                EXIT JSCAN
+             ENDIF
+          ENDDO
+       ENDDO JSCAN
+    ENDIF
 
-!-----------------------------------------------------------------------
-   ILOOP : DO I = its, ite
-      ! Reset GLACR and ICE at the start of every iteration
-      GLACR = 0
-      ICE   = 0
+#ifdef _OPENMP_GPU
+    ! The Noah-MP device routines allocate a number of variable-length
+    ! automatic arrays; nvfortran emits device-side malloc for these.
+    ! The default 8 MB device heap is too small for a full 26k-column
+    ! tile, so enlarge it once before the first launch.
+    IF (.NOT. noahmp_gpu_heap_set) THEN
+       ierr_cuda = cuCtxSetLimit(2_C_INT, 536870912_C_SIZE_T)
+       noahmp_gpu_heap_set = .TRUE.
+    ENDIF
+#endif
 
-    IF (XICE(I,J) >= XICE_THRES) THEN
-       ICE = 1                            ! Sea-ice point
-
-       SH2O  (i,1:NSOIL,j) = 1.0
-       XLAIXY(i,j)         = 0.01
-
-       CYCLE ILOOP ! Skip any processing at sea-ice points
-
+    IF (gpu_ok) THEN
+!$omp target teams distribute parallel do collapse(2)
+       JLOOP_G : DO J=jts,jte
+          ILOOP_G : DO I = its,ite
+             CALL NOAHMP_COLUMN_GPU(I, J, ZSOIL, YEARLEN, IPRINT, ims, ime, jms, jme, kms, kme, kts, &
+                                     kte, ACCECAN, ACCEDIR, ACCETRAN, ACCPRCP, ACSNOM, ACSNOW, ALBEDO, &
+                                     ALBOLDXY, ALBSNDXY, ALBSNIXY, APARXY, AXAJ_2D, BEXP_3D, BGAPXY, &
+                                     BXAJ_2D, CANICEXY, CANLIQXY, CANWAT, CHB2XY, CHBXY, CHLEAFXY, &
+                                     CHUCXY, CHV2XY, CHVXY, CHXY, CMXY, COSZIN, CWPVT_2D, DEEPRECHXY, &
+                                     DKSAT_3D, DT, DWSAT_3D, DX, DZ8W, DZS, EAHXY, ECANXY, EDIRXY, &
+                                     EMISS, ETRANXY, EVBXY, EVCXY, EVGXY, FASTCPXY, FIRAXY, FSAXY, &
+                                     FVEGXY, FWETXY, GHBXY, GHVXY, GLW, GPPXY, GRDFLX, HFX, HVT_2D, &
+                                     IMPERV_2D, INFXSRT, IOPT_IMPERV, IRBXY, IRCXY, IRGXY, ISLTYP, &
+                                     ISNOWXY, IVGTYP, JULIAN, LFMASSXY, LH, MFSNO_2D, MP_2D, MP_GRAUP, &
+                                     MP_HAIL, MP_RAINC, MP_RAINNC, MP_SHCV, MP_SNOW, NEEXY, NPPXY, &
+                                     NSOIL, P8W3D, PRECIP_IN, PSISAT_3D, PSNXY, Q2MBXY, Q2MVXY, QFX, &
+                                     QRAINXY, QSFC, QSNOWXY, QUARTZ_3D, QV3D, RECHXY, REFDK_2D, &
+                                     REFKDT_2D, RSSHAXY, RSSUNXY, RSURFEXP_2D, RSURFSNOW_2D, RTMASSXY, &
+                                     RUNSBXY, RUNSFXY, SAGXY, SAVXY, SCAMAX_2D, sfcheadrt, SFCRUNOFF, &
+                                     SH2O, SHBXY, SHCXY, SHGXY, SLOPE_2D, SMCDRY_3D, SMCMAX_3D, &
+                                     SMCREF_3D, SMCWLT_3D, SMCWTDXY, SMOIS, SMOISEQ, SMSTAV, SMSTOT, &
+                                     SNEQVOXY, SNICEXY, SNLIQXY, SNOW, SNOWC, SNOWH, SNOWRETFAC_2D, &
+                                     SNOWT_AVG, SOILICE, SOILSAT, SOILSAT_TOP, soldrain, SR, SSI_2D, &
+                                     STBLCPXY, STMASSXY, SWDOWN, T2MBXY, T2MVXY, T3D, TAHXY, TAU0_2D, &
+                                     TAUSSXY, TGBXY, TGVXY, TGXY, TMN, TRADXY, TRXY, TSK, TSLB, TSNOXY, &
+                                     TVXY, U_PHY, UDRUNOFF, V_PHY, VCMX25_2D, VEGFRA, VEGMAX, WAXY, &
+                                     WGAPXY, WOODXY, WSLAKEXY, WTXY, XICE, XICE_THRES, XLAIXY, XLAND, &
+                                     XLATIN, XSAIXY, XXAJ_2D, Z0, ZNT, ZSNSOXY, ZWTXY)
+          ENDDO ILOOP_G
+       ENDDO JLOOP_G
+!$omp end target teams distribute parallel do
     ELSE
-
-       IF((XLAND(I,J)-1.5) >= 0.) CYCLE ILOOP   ! Open water case
-
-!     2D to 1D
-
-! IN only
-
-       COSZ   = COSZIN  (I,J)                         ! cos zenith angle []
-       LAT    = XLATIN  (I,J)                         ! latitude [rad]
-       Z_ML   = 0.5*DZ8W(I,1,J)                       ! DZ8W: thickness of full levels; ZLVL forcing height [m]
-       VEGTYP = IVGTYP(I,J)                           ! vegetation type
-       SOILTYP= ISLTYP(I,J)                           ! soil type
-       FVEG   = VEGFRA(I,J)/100.                      ! vegetation fraction [0-1]
-       FVGMAX = VEGMAX (I,J)/100.                     ! Vegetation fraction annual max [0-1]
-       TBOT = TMN(I,J)                                ! Fixed deep soil temperature for land
-       T_ML   = T3D(I,1,J)                            ! temperature defined at intermediate level [K]
-       Q_ML   = QV3D(I,1,J)/(1.0+QV3D(I,1,J))         ! convert from mixing ratio to specific humidity [kg/kg]
-       U_ML   = U_PHY(I,1,J)                          ! u-wind at interface [m/s]
-       V_ML   = V_PHY(I,1,J)                          ! v-wind at interface [m/s]
-       SWDN   = SWDOWN(I,J)                           ! shortwave down from SW scheme [W/m2]
-       LWDN   = GLW(I,J)                              ! total longwave down from LW scheme [W/m2]
-       P_ML   =(P8W3D(I,KTS+1,J)+P8W3D(I,KTS,J))*0.5  ! surface pressure defined at intermediate level [Pa]
-	                                              !    consistent with temperature, mixing ratio
-       PSFC   = P8W3D(I,1,J)                          ! surface pressure defined a full levels [Pa]
-       PRCP   = PRECIP_IN (I,J) / DT                  ! timestep total precip rate (glacier) [mm/s]! MB: v3.7
-
-       CROPTYPE = 0
-       if (crocus_opt /= 0) then
-          ZFLOW_ICE = 0
-          ZFLOW_SNOW = 0
-       end if
-
-       IF (PRESENT(MP_RAINC) .AND. PRESENT(MP_RAINNC) .AND. PRESENT(MP_SHCV) .AND. &
-           PRESENT(MP_SNOW)  .AND. PRESENT(MP_GRAUP)  .AND. PRESENT(MP_HAIL)   ) THEN
-
-         PRCPCONV  = MP_RAINC (I,J)/DT                ! timestep convective precip rate [mm/s]     ! MB: v3.7
-         PRCPNONC  = MP_RAINNC(I,J)/DT                ! timestep non-convective precip rate [mm/s] ! MB: v3.7
-         PRCPSHCV  = MP_SHCV(I,J)  /DT                ! timestep shallow conv precip rate [mm/s]   ! MB: v3.7
-         PRCPSNOW  = MP_SNOW(I,J)  /DT                ! timestep snow precip rate [mm/s]           ! MB: v3.7
-         PRCPGRPL  = MP_GRAUP(I,J) /DT                ! timestep graupel precip rate [mm/s]        ! MB: v3.7
-         PRCPHAIL  = MP_HAIL(I,J)  /DT                ! timestep hail precip rate [mm/s]           ! MB: v3.7
-
-         PRCPOTHR  = PRCP - PRCPCONV - PRCPNONC - PRCPSHCV ! take care of other (fog) contained in rainbl
-	 PRCPOTHR  = MAX(0.0,PRCPOTHR)
-	 PRCPNONC  = PRCPNONC + PRCPOTHR
-         PRCPSNOW  = PRCPSNOW + SR(I,J)  * PRCPOTHR
-       ELSE
-         PRCPCONV  = 0.
-         PRCPNONC  = PRCP
-         PRCPSHCV  = 0.
-         PRCPSNOW  = SR(I,J) * PRCP
-         PRCPGRPL  = 0.
-         PRCPHAIL  = 0.
-       ENDIF
-
-! IN/OUT fields
-
-       ISNOW                 = ISNOWXY (I,J)                ! snow layers []
-       SMC  (      1:NSOIL)  = SMOIS   (I,      1:NSOIL,J)  ! soil total moisture [m3/m3]
-       SMH2O(      1:NSOIL)  = SH2O    (I,      1:NSOIL,J)  ! soil liquid moisture [m3/m3]
-       STC  (-NSNOW+1:    0) = TSNOXY  (I,-NSNOW+1:    0,J) ! snow temperatures [K]
-       STC  (      1:NSOIL)  = TSLB    (I,      1:NSOIL,J)  ! soil temperatures [K]
-       SWE                   = SNOW    (I,J)                ! snow water equivalent [mm]
-       SNDPTH                = SNOWH   (I,J)                ! snow depth [m]
-       QSFC1D                = QSFC    (I,J)
-
-! INOUT (with no Noah LSM equivalent)
-
-       TV                    = TVXY    (I,J)                ! leaf temperature [K]
-       TG                    = TGXY    (I,J)                ! ground temperature [K]
-       CANLIQ                = CANLIQXY(I,J)                ! canopy liquid water [mm]
-       CANICE                = CANICEXY(I,J)                ! canopy frozen water [mm]
-       EAH                   = EAHXY   (I,J)                ! canopy vapor pressure [Pa]
-       TAH                   = TAHXY   (I,J)                ! canopy temperature [K]
-       CM                    = CMXY    (I,J)                ! avg. momentum exchange (MP only) [m/s]
-       CH                    = CHXY    (I,J)                ! avg. heat exchange (MP only) [m/s]
-       FWET                  = FWETXY  (I,J)                ! canopy fraction wet or snow
-       SNEQVO                = SNEQVOXY(I,J)                ! SWE previous timestep
-       ALBOLD                = ALBOLDXY(I,J)                ! albedo previous timestep, for snow aging
-       QSNOW                 = QSNOWXY (I,J)                ! snow falling on ground
-       QRAIN                 = QRAINXY (I,J)                ! rain falling on ground
-       WSLAKE                = WSLAKEXY(I,J)                ! lake water storage (can be neg.) (mm)
-       ZWT                   = ZWTXY   (I,J)                ! depth to water table [m]
-       WA                    = WAXY    (I,J)                ! water storage in aquifer [mm]
-       WT                    = WTXY    (I,J)                ! water in aquifer&saturated soil [mm]
-       ZSNSO(-NSNOW+1:NSOIL) = ZSNSOXY (I,-NSNOW+1:NSOIL,J) ! depth to layer interface
-       SNICE(-NSNOW+1:    0) = SNICEXY (I,-NSNOW+1:    0,J) ! snow layer ice content
-       SNLIQ(-NSNOW+1:    0) = SNLIQXY (I,-NSNOW+1:    0,J) ! snow layer water content
-       LFMASS                = LFMASSXY(I,J)                ! leaf mass
-       RTMASS                = RTMASSXY(I,J)                ! root mass
-       STMASS                = STMASSXY(I,J)                ! stem mass
-       WOOD                  = WOODXY  (I,J)                ! mass of wood (incl. woody roots) [g/m2]
-       STBLCP                = STBLCPXY(I,J)                ! stable carbon pool
-       FASTCP                = FASTCPXY(I,J)                ! fast carbon pool
-       PLAI                  = XLAIXY  (I,J)                ! leaf area index [-] (no snow effects)
-       PSAI                  = XSAIXY  (I,J)                ! stem area index [-] (no snow effects)
-       TAUSS                 = TAUSSXY (I,J)                ! non-dimensional snow age
-       SMCEQ(       1:NSOIL) = SMOISEQ (I,       1:NSOIL,J)
-       SMCWTD                = SMCWTDXY(I,J)
-       RECH                  = 0.
-       DEEPRECH              = 0.
-
-       SLOPETYP     = 1                               ! set underground runoff slope term
-       IST          = 1                               ! MP surface type: 1 = land; 2 = lake
-       SOILCOLOR    = 4                               ! soil color: assuming a middle color category ?????????
-
-       IF(SOILTYP == 14 .AND. XICE(I,J) == 0.) THEN
-          IF(IPRINT) PRINT *, ' SOIL TYPE FOUND TO BE WATER AT A LAND-POINT'
-          IF(IPRINT) PRINT *, i,j,'RESET SOIL in surfce.F'
-          SOILTYP = 7
-       ENDIF
-
-#ifdef SPATIAL_SOIL
-       parameters%bexp   = BEXP_3D  (I,1:NSOIL,J) ! C-H B exponent
-       parameters%smcdry = SMCDRY_3D(I,1:NSOIL,J) ! Soil Moisture Limit: Dry
-       parameters%smcwlt = SMCWLT_3D(I,1:NSOIL,J) ! Soil Moisture Limit: Wilt
-       parameters%smcref = SMCREF_3D(I,1:NSOIL,J) ! Soil Moisture Limit: Reference
-       parameters%smcmax = SMCMAX_3D(I,1:NSOIL,J) ! Soil Moisture Limit: Max
-       parameters%dksat  = DKSAT_3D (I,1:NSOIL,J) ! Saturated Soil Conductivity
-       parameters%dwsat  = DWSAT_3D (I,1:NSOIL,J) ! Saturated Soil Diffusivity
-       parameters%psisat = PSISAT_3D(I,1:NSOIL,J) ! Saturated Matric Potential
-       parameters%quartz = QUARTZ_3D(I,1:NSOIL,J) ! Soil quartz content
-       parameters%refdk  = REFDK_2D (I,J)         ! Reference Soil Conductivity
-       parameters%refkdt = REFKDT_2D(I,J)         ! Soil Infiltration Parameter
-       parameters%slope  = SLOPE_2D (I,J)         ! Soil Drainage Parameter
-       parameters%cwpvt  = CWPVT_2D(I,J)          ! Canopy wind parameter
-       parameters%vcmx25 = VCMX25_2D(I,J)         ! VCmax at 25C
-       parameters%mp     = MP_2D(I,J)             ! Slope of Ball-Berry rs-P relationship
-       parameters%hvt    = HVT_2D(I,J)            ! Canopy Height
-       parameters%mfsno  = MFSNO_2D(I,J)          ! Snow cover m parameter
-       parameters%rsurf_exp = RSURFEXP_2D(I,J)    ! exponent in the shape parameter for soil resistance option 1
-       parameters%axaj   = AXAJ_2D(I,J)           ! Xinanjiang: Tension water distribution inflection parameter [-]
-       parameters%bxaj   = BXAJ_2D(I,J)           ! Xinanjiang: Tension water distribution shape parameter [-]
-       parameters%xxaj   = XXAJ_2D(I,J)           ! Xinanjiang: Free water distribution shape parameter [-]
-       parameters%imperv = IMPERV_2D(I,J)         ! impervious fraction
-       parameters%ssi    = SSI_2D(I,J)            ! liquid water holding capacity for snowpack (m3/m3)
-       parameters%snow_ret_fac = SNOWRETFAC_2D(I,J)   ! snowpack water release timescale factor (1/s)
-       parameters%tau0   = TAU0_2D(I,J)           ! tau0 from Yang97 eqn. 10a
-       parameters%rsurf_snow = RSURFSNOW_2D(I,J)  ! surface resistence for snow [s/m]
-       parameters%scamax = SCAMAX_2D(I,J)         ! maximum fractional snow covered area (0.0-1.0)
 #endif
-       CALL TRANSFER_MP_PARAMETERS(VEGTYP,SOILTYP,SLOPETYP,SOILCOLOR,CROPTYPE,parameters,iopt_imperv)
-
-       GRAIN = 0.0                ! mass of grain [g/m2]
-       GDD   = 0.0                ! growing degree days
-       PGS   = 0                  ! crop growth stage
-
-       if (HVT_TABLE(VEGTYP) > 0.0) then
-         parameters%hvb = parameters%hvt * HVB_TABLE(VEGTYP) / HVT_TABLE(VEGTYP)
-       else
-         parameters%hvb = 0.0
-       endif
-
-       !ADCHANGE: Add some sanity checks in case calibration knocks the order of these out of sequence.
-       !The min diffs were pulled from the existing SOILPARM.TBL defaults.
-       !Currently water is 0, so enforcing 0 as the absolute min.
-       parameters%smcmax = min(parameters%smcmax, 1.0)
-       parameters%smcref = max(min(parameters%smcref, parameters%smcmax - 0.01), 0.0)
-       parameters%smcwlt = max(min(parameters%smcwlt, parameters%smcref - 0.01), 0.0)
-       parameters%smcdry = max(min(parameters%smcdry, parameters%smcref - 0.01), 0.0)
-
-! Initialized local
-
-       FICEOLD = 0.0
-       FICEOLD(ISNOW+1:0) = SNICEXY(I,ISNOW+1:0,J) &  ! snow ice fraction
-           /(SNICEXY(I,ISNOW+1:0,J)+SNLIQXY(I,ISNOW+1:0,J))
-       CO2PP  = CO2_TABLE * P_ML                      ! partial pressure co2 [Pa]
-       O2PP   = O2_TABLE  * P_ML                      ! partial pressure  o2 [Pa]
-       FOLN   = 1.0                                   ! for now, set to nitrogen saturation
-       QC     = undefined_value                       ! test dummy value
-       PBLH   = undefined_value                       ! test dummy value ! PBL height
-       DZ8W1D = DZ8W (I,1,J)                          ! thickness of atmospheric layers
-
-! Initialize crocus, !  Do this before NOAHMP, so that outputs (such as TG) from Noah-mp glacier affect Crocus this step
-       if (crocus_opt /= 0) then
-          GLACINFOH = GLACINFO(I,J)   ! vegetation type
-
-          ZP_SNOWSWE(1,1:act_level) = PSNOWSWEXY(I,1:act_level,J)
-          ZP_SNOWRHO(1,1:act_level) = PSNOWRHOXY(I,1:act_level,J)
-          ZP_SNOWHEAT(1,1:act_level) = PSNOWHEATXY(I,1:act_level,J)
-          ZP_SNOWGRAN1(1,1:act_level) = PSNOWGRAN1XY(I,1:act_level,J)
-          ZP_SNOWGRAN2(1,1:act_level) = PSNOWGRAN2XY(I,1:act_level,J)
-          ZP_SNOWHIST(1,1:act_level) = PSNOWHISTXY(I,1:act_level,J)
-          ZP_SNOWAGE(1,1:act_level)= PSNOWAGEXY(I,1:act_level,J)
-          ZP_SNOWLIQ(1,1:act_level) = PSNOWLIQXY(I,1:act_level,J)
-          ZP_SNOWTEMP(1,1:act_level) = PSNOWTEMPXY(I,1:act_level,J)
-          ZP_SNOWDZ(1,1:act_level) = PSNOWDZXY(I,1:act_level,J)
-          ZP_SNOWALB(1) =  PSNOWALBXY(I,J)
-          ZP_EVAP(1)    =  0 !PSNOWEVAPXY(I,J)
-          ZP_vis_icealb(1) = VIS_ICEALB(I,J)
-
-          ZP_ZENITH    = ACOS(COSZIN(I,J))
-
-          ! Currently the surfex naming convention is being used
-          ZP_PS(1)  =   PSFC
-          ZP_SRSNOW(1) = QSNOW
-          ZP_TA(1) = T_ML
-          ZP_TG(1)  =  TSLB(i,1,j)
-          IF (ZP_SNOWTEMP(1,3) .ne. 0 ) then
-             ZP_TG(1)  =  (TSLB(i,1,j)+ZP_SNOWTEMP(1,3))/2.
-          end if
-          ZP_RHOA(1) = P_ML/(T_ML*287.058)
-          ZP_SW_RAD(1)  = SWDN
-          ZP_LW_RAD(1)  = LWDN
-          ZP_ZREF(1)       = Z_ML
-          ZP_HSNOW(1)   = FSH
-          ZP_LES3L(1)      = FGEV
-          ZP_EVAP(1)       = ESOIL
-          ZP_EMISNOW(1) = EMISSI
-          ZP_CDSNOW(1)  = CM
-          ZP_CHSNOW(1)  = CH
-          ZP_QS(1)             = QSFC1D
-          ZP_QA(1)             =Q_ML
-          ZP_ALB(1)            = ALBEDO(I,J) !soil/vegetation albedo. Is SALB combined snow/soil albedo?
-          ZP_EXNA(1)             = (P_ML/1.e5)** (287.04/1004.6) !(P/XP00)**(XRD/XCPD)
-          ZP_EXNS(1)             = (PSFC/1.e5)** (287.04/1004.6) !(P/XP00)**(XRD/XCPD)
-          ZP_DIRCOSZW(1)   = 1.0    !(for now we use a flat surface)
-          ZP_UREF(1)            = Z_ML
-
-          ZP_Z0EFF(1)          =  XZ0SN
-          ZP_Z0NAT(1)         =  XZ0SN
-          ZP_Z0HNAT(1)      = XZ0HSN
-
-          !     in offline mode, A_COEF = 0, and B_COEF = variable of interest at atmospheric level  (Boone et al, 2017; The interaction between soil-biasphere-------)
-          ZP_PSN3L(1)    = 1.0
-          ZP_VMOD(1)     = 1.0      !(assume terrain is flat)
-          ZP_D_G(1)         = 0.1   ! should read from namelits (soil_thick_input)
-
-          !     Fluxes
-          ZP_FSA_CROCUS(1)  = 0
-          ZP_FSR_CROCUS(1) = 0
-          ZP_FIRA_CROCUS(1) = 0
-
-          ZP_SOILCOND(1) = 0.32333+(0.10073*(-ZSNSO(1)))
-
-          ZP_PEW_A_COEF(1)  = 0.0
-          ZP_PEW_B_COEF(1)  = sqrt(U_ML**2+V_ML**2)
-          ZP_PET_A_COEF(1)    =0.0
-          ZP_PEQ_A_COEF(1)   = 0.0
-          ZP_PET_B_COEF(1)   = T_ML*(1.e5/P_ML)** (287.04/1004.6)
-          ZP_PEQ_B_COEF(1)   = Q_ML
-
-          ZP_VMOD(1)  =      ZP_PEW_B_COEF(1)
-
-
-          ! Added from module_sf_noahmp_glacier:
-          ! partition precipitation into rain and snow (from CANWATER)
-          ! Jordan (1991)
-          IF(IOPT_SNF == 1 .OR. IOPT_SNF == 4) THEN
-             IF(T_ML > ZTFRZ+2.5)THEN
-                ZFPICE = 0.
-             ELSE
-                IF(T_ML <= ZTFRZ+0.5)THEN
-                   ZFPICE = 1.0
-                ELSE IF(T_ML <= ZTFRZ+2.)THEN
-                   ZFPICE = 1.-(-54.632 + 0.2*T_ML)
-                ELSE
-                   ZFPICE = 0.6
-                ENDIF
-             ENDIF
-          ENDIF
-
-          IF(IOPT_SNF == 2) THEN
-             IF(T_ML >= ZTFRZ+2.2) THEN
-                ZFPICE = 0.
-             ELSE
-                ZFPICE = 1.0
-             ENDIF
-          ENDIF
-
-          IF(IOPT_SNF == 3) THEN
-             IF(T_ML >= ZTFRZ) THEN
-                ZFPICE = 0.
-             ELSE
-                ZFPICE = 1.0
-             ENDIF
-          ENDIF
-
-          !     Hedstrom NR and JW Pomeroy (1998), Hydrol. Processes, 12, 1611-1625
-          !     fresh snow density
-
-          ZP_RRSNOW(1)   = PRCP* (1.-ZFPICE)
-          ZP_SRSNOW(1)   = PRCP*ZFPICE
-
-          ZP_THRUFAL(:) = 0.0
-      end if ! crocus_opt /= 0
-
-       IF(VEGTYP == 25) FVEG = 0.0                  ! Set playa, lava, sand to bare
-       IF(VEGTYP == 25) PLAI = 0.0
-       IF(VEGTYP == 26) FVEG = 0.0                  ! hard coded for USGS
-       IF(VEGTYP == 26) PLAI = 0.0
-       IF(VEGTYP == 27) FVEG = 0.0
-       IF(VEGTYP == 27) PLAI = 0.0
-
-       ! If running crocus, test if glaicer has has comletely melted, then RUN NoahMP
-       IF ( (crocus_opt == 0) .or. (GLACINFOH == 1 .and. ZP_SNOWDZ(1,1) .eq. 0.0)) THEN
-          IF ( VEGTYP == ISICE_TABLE ) THEN
-             ICE = -1                           ! Land-ice point
-             if (crocus_opt /= 0) &
-                  GLACR = 1
-             CALL NOAHMP_OPTIONS_GLACIER(IOPT_ALB  ,IOPT_SNF  ,IOPT_TBOT, IOPT_STC, IOPT_GLA )
-
-             TBOT = MIN(TBOT,263.15)                      ! set deep temp to at most -10C
-             CALL NOAHMP_GLACIER(I,       J,    COSZ,   NSNOW,   NSOIL,      DT, & ! IN : Time/Space/Model-related
-                              T_ML,    P_ML,    U_ML,    V_ML,    Q_ML,    SWDN, & ! IN : Forcing
-                              PRCP,    LWDN,    TBOT,    Z_ML, FICEOLD,   ZSOIL, & ! IN : Forcing
-                              parameters%swe_limit,                              & ! IN : Forcing
-                             QSNOW, QRAIN, SNEQVO,  ALBOLD,   CM,   CH,   ISNOW, & ! IN/OUT :
-                               SWE,     SMC,   ZSNSO,  SNDPTH,   SNICE,   SNLIQ, & ! IN/OUT :
-                                TG,     STC,   SMH2O,   TAUSS,  QSFC1D,          & ! IN/OUT :
-                               FSA,     FSR,    FIRA,     FSH,    FGEV,   SSOIL, & ! OUT :
-                              TRAD,   ESOIL,   RUNSF,   RUNSB,     SAG,    SALB, & ! OUT :
-                             QSNBOT,PONDING,PONDING1,PONDING2,    T2MB,    Q2MB, & ! OUT :
-                             EMISSI,  FPICE,    CHB2 &                             ! OUT :
-#ifdef WRF_HYDRO
-                             , sfcheadrt(i,j)                                      &
-#endif
-                             )
-          ENDIF ! VEGTYP == ISICE_TABLE
-       ELSE IF (crocus_opt /= 0 .and. GLACINFOH == 1 .and. ZP_SNOWDZ(1,1) .gt. 0.0) THEN
-          ICE = -1               ! Land-ice point
-          GLACR= 1
-          CALL NOAHMP_OPTIONS_GLACIER(IOPT_ALB  ,IOPT_SNF  ,IOPT_TBOT, IOPT_STC, IOPT_GLA )
-          TBOT = MIN(TBOT,263.15) ! set deep temp to at most -10C
-                                  ! send snow info from crocus to Noahmp_glacier to calc 2m temps etc
-                                  ! move NOAHMP_GLACIER to after CROCUS
-                                  ! for temperatre glacier, set top soil temp to 272
-          ZP_TG(1) = 272.0
-          ! Why is this if block here? Not sure top condition would ever trigger  
-          ! given we are already in an if block requiring ZP_SNOWDZ(1,1) .gt. 0.0. (AD)
-          IF (ZP_SNOWDZ(1,1) .eq. 0.0 .and. ZP_SRSNOW(1) .eq. 0.0) THEN
-          ELSE
-            CALL SNOWCRO(HSNOWRES, OGLACIER, HIMPLICIT_WIND,                   & !(IN)
-                  ZP_PEW_A_COEF, ZP_PEW_B_COEF,                                & !(IN)
-                  ZP_PET_A_COEF, ZP_PEQ_A_COEF, ZP_PET_B_COEF, ZP_PEQ_B_COEF,  & !(IN)
-                  ZP_SNOWSWE,ZP_SNOWRHO, ZP_SNOWHEAT, ZP_SNOWALB,              & ! (INOUT) !several layers
-                  ZP_SNOWGRAN1, ZP_SNOWGRAN2, ZP_SNOWHIST, ZP_SNOWAGE, DT,     & !(INOUT) PTSTEP: (IN)
-                  ZP_PS, ZP_SRSNOW, ZP_RRSNOW ,ZP_PSN3L, ZP_TA, ZP_TG,         & !(IN)
-                  ZP_SW_RAD, ZP_QA, ZP_VMOD, ZP_LW_RAD, ZP_RHOA, ZP_UREF,      & !(IN)
-                  ZP_EXNS, ZP_EXNA, ZP_DIRCOSZW, ZP_ZREF, ZP_Z0NAT, ZP_Z0EFF,  & !(IN)
-                  ZP_Z0HNAT, ZP_ALB, ZP_SOILCOND, ZP_D_G,                      & !(IN)
-                  ZP_SNOWLIQ,                                                  & !(OUT)
-                  ZP_SNOWTEMP, ZP_SNOWDZ, ZP_THRUFAL, ZP_GRNDFLUX, ZP_EVAPCOR, & !(OUT)
-                  ZP_RNSNOW, ZP_HSNOW, ZP_GFLUXSNOW, ZP_HPSNOW, ZP_LES3L,      & !(OUT)
-                  ZP_LEL3L, ZP_EVAP, ZP_SNDRIFT, ZP_RI,                        & !(OUT)
-                  ZP_EMISNOW, ZP_CDSNOW, ZP_USTARSNOW,                         & !(OUT)
-                  ZP_CHSNOW, ZP_SNOWHMASS, ZP_QS,                              & !(OUT)
-                  ZP_VEGTYPE, ZP_ZENITH,                                       & !(IN)
-                  OSNOWDRIFT,OSNOWDRIFT_SUBLIM,                                & !(IN)
-                  OSNOW_ABS_ZENITH, HSNOWMETAMO,HSNOWRAD,                      &
-                  act_level, ZP_VIS_ICEALB,                                    &
-                  ZP_FSA_CROCUS, ZP_FSR_CROCUS, ZP_FIRA_CROCUS,                &
-                  ZFLOW_ICE, ZFLOW_SNOW,                                       &
-                  I,J) !(OUT)
-
-             !  Call to NOAHM_GLACIER to after CROCUS to calculte 2m temp and other 2m variables.
-             !  But use snow info from CROCUS.
-
-             ZSNSO(-NSNOW:0) = 0.0
-             ALBOLD= ZP_SNOWALB(1)
-             SNDPTHH = sum(ZP_SNOWDZ)
-             SNEQVOH= sum(PSNOWSWEXY(I,:,J))
-             SWEH = sum(ZP_SNOWDZ) ! duplicate of SNDPTHH?
-             ZSNSOTH(-1)=-SNDPTHH/2
-             zsnsoTH(0)=-SNDPTHH
-             ZSNSOTH(1)=-SNDPTHH-0.1
-             zSNSOTH(2)=ZSNSO(1)-0.3
-             zSNSOTH(3)=ZSNSO(2)-0.6
-             zSNSOTH(4)=ZSNSO(3)-1.0
-             STC(-NSNOW+3)=273.15
-             STC(-NSNOW+2)=(ZP_SNOWTEMP(1,1))
-             ISNOW=-NSNOW+1 ! (for glacier, always assume a snow layer)
-             SNICEH=sum(PSNOWDZXY(I,:,J))*1000./(NSNOW)
-             if (SNDPTHH .eq. 0) then
-                if(VEGTYP .eq. 24) then
-                   ISNOW=1
-                else
-                   ISNOW=0
-                endif
-             endif
-
-             CALL NOAHMP_GLACIER(     I,       J,    COSZ,   NSNOW,   NSOIL,      DT, & ! IN : Time/Space/Model-related
-                  T_ML,    P_ML,    U_ML,    V_ML,    Q_ML,    SWDN,   & ! IN : Forcing
-                  PRCP,    LWDN,    TBOT,    Z_ML, FICEOLD,   ZSOIL,   & ! IN : Forcing
-                  parameters%swe_limit                               , & ! IN : Forcing
-                  QSNOW, QRAIN, SNEQVOH,  ALBOLD,   CM,   CH,   ISNOW, & ! IN/OUT :
-!                 SWE,     SMC,   ZSNSO,  SNDPTH,   SNICE,   SNLIQ,    & ! IN/OUT :
-                  SWEH,     SMC,   ZSNSOTH,  SNDPTHH,   SNICEH,   SNLIQ, & ! IN/OUT :
-                  TG,     STC,   SMH2O,   TAUSS,  QSFC1D,              & ! IN/OUT :
-                  FSA,     FSR,    FIRA,     FSH,    FGEV,   SSOIL,    & ! OUT :
-                  TRAD,   ESOIL,   RUNSF,   RUNSB,     SAG,    SALB,   & ! OUT :
-                  QSNBOT,PONDING,PONDING1,PONDING2,    T2MB,    Q2MB,  & ! OUT :
-                  EMISSI,  FPICE,    CHB2                              & ! OUT :
-#ifdef WRF_HYDRO
-                  , sfcheadrt(i,j)                                     &
-#endif
-             )
-
-
-             RUNSF=ZP_THRUFAL(1)
-             RUNSB=0.            ! assume that there are no subsurface runoff under the glacier.
-#ifdef WRF_HYDRO
-             RUNSF=ZP_THRUFAL(1)+sfcheadrt(i,j)/DT
+    JLOOP : DO J=jts,jte
+       ILOOP : DO I = its,ite
+#include "module_sf_noahmpdrv_column.inc"
+       ENDDO ILOOP
+    ENDDO JLOOP
+#ifdef _OPENMP_GPU
+    ENDIF
 #endif
 
-             SNLIQ = 0
-             FOO1 = MAX((ZP_LEL3L+ZP_LES3L)/2.8440E06,0.)
-             FOO2 = ABS(MIN((ZP_LEL3L+ZP_LES3L)/2.8440E06,0.))
-
-             FSA = ZP_FSA_CROCUS(1)
-             FSR = ZP_FSR_CROCUS(1)
-             FIRA = ZP_FIRA_CROCUS(1)
-             FSH = ZP_HSNOW(1)
-             FGEV = ZP_LEL3L(1)+ZP_LES3L(1)
-             SSOIL=ZP_GRNDFLUX(1)
-             ESOIL = FOO1(1)-FOO2(1)
-
-             TG=ZP_SNOWTEMP(1,1)
-             STC   (      1:NSOIL)=273.16
-
-             ! If a crocus glacier cell has melted out, need to reset so NoahMP can take over.
-             ! Note that NOAHMP_GLACIER call above updates SNDPTHH, so we are checking ZP_SNOWDZ instead.
-             ! Also note that Crocus can generate VERY small negative ZP_SNOWDZ, so we use a <= test.
-             ! The negative outputs should probably be caught and fixed in Crocus.
-             if (ZP_SNOWDZ(1,1) .le. 0.0) then
-               print *, "Crocus glacier cell has melted out. Switching to NoahMP.", i, j
-               GLACR = 0
-               ! Resetting soil moisture to max possible for a soil (smc=1 while glacier).
-               ! This will not conserve mass, but avoids unphysical condition when we transition to NoahMP.
-               ! Scaling liquid content based on original ratio (likely small since frozen).
-               if (all(smc .gt. 0.)) then
-                 liq_frac = smh2o/smc
-                 smc = min(smc, parameters%smcmax)
-                 smh2o = smc*liq_frac
-               endif
-             end if
-
-             !----------------
-          ENDIF ! If not (ZP_SNOWDZ(1,1) .eq. 0.0 .and. ZP_SRSNOW(1) .eq. 0.0)
-                ! If crocus is not running, use the original NOAH-MP glacier
-       ELSE IF (crocus_opt /= 0 .and. &
-            GLACINFOH .ne. 1 .and. &
-            VEGTYP == ISICE_TABLE) THEN ! all other glacier grid points
-          ICE = -1
-          GLACR= 1
-          CALL NOAHMP_OPTIONS_GLACIER(IOPT_ALB  ,IOPT_SNF  ,IOPT_TBOT, IOPT_STC, IOPT_GLA )
-          TBOT = MIN(TBOT,263.15) ! set deep temp to at most -10C
-
-          CALL NOAHMP_GLACIER(     I,       J,    COSZ,   NSNOW,   NSOIL,      DT, & ! IN : Time/Space/Model-related
-               T_ML,    P_ML,    U_ML,    V_ML,    Q_ML,    SWDN,  & ! IN : Forcing
-               PRCP,    LWDN,    TBOT,    Z_ML, FICEOLD,   ZSOIL,  & ! IN : Forcing
-               parameters%swe_limit,                               &
-               QSNOW, QRAIN, SNEQVO,  ALBOLD,   CM,   CH,   ISNOW, & ! IN/OUT :
-               SWE,     SMC,   ZSNSO,  SNDPTH,   SNICE,   SNLIQ,   & ! IN/OUT :
-               TG,     STC,   SMH2O,   TAUSS,  QSFC1D,             & ! IN/OUT :
-               FSA,     FSR,    FIRA,     FSH,    FGEV,   SSOIL,   & ! OUT :
-               TRAD,   ESOIL,   RUNSF,   RUNSB,     SAG,    SALB,  & ! OUT :
-               QSNBOT,PONDING,PONDING1,PONDING2,    T2MB,    Q2MB, & ! OUT :
-               EMISSI,  FPICE,    CHB2                             & ! OUT :
-#ifdef WRF_HYDRO
-               , sfcheadrt(i,j)                                    &
-#endif
-               )
-       ENDIF
-
-       IF ((crocus_opt == 0 .and. VEGTYP == ISICE_TABLE) .or. GLACR == 1) THEN
-         FSNO   = 1.0
-         TV     = undefined_value     ! Output from standard Noah-MP undefined for glacier points
-         TGB    = TG
-         CANICE = undefined_value
-         CANLIQ = undefined_value
-         EAH    = undefined_value
-         TAH    = undefined_value
-         FWET   = undefined_value
-         WSLAKE = undefined_value
-         ZWT    = undefined_value
-         WA     = undefined_value
-         WT     = undefined_value
-         LFMASS = undefined_value
-         RTMASS = undefined_value
-         STMASS = undefined_value
-         WOOD   = undefined_value
-         STBLCP = undefined_value
-         FASTCP = undefined_value
-         PLAI   = undefined_value
-         PSAI   = undefined_value
-         T2MV   = undefined_value
-         Q2MV   = undefined_value
-         NEE    = undefined_value
-         GPP    = undefined_value
-         NPP    = undefined_value
-         FVEGMP = 0.0
-         ECAN   = undefined_value
-         ETRAN  = undefined_value
-         APAR   = undefined_value
-         PSN    = undefined_value
-         SAV    = undefined_value
-         RSSUN  = undefined_value
-         RSSHA  = undefined_value
-         BGAP   = undefined_value
-         WGAP   = undefined_value
-         TGV    = undefined_value
-         CHV    = undefined_value
-         CHB    = CH
-         IRC    = undefined_value
-         IRG    = undefined_value
-         SHC    = undefined_value
-         SHG    = undefined_value
-         EVG    = undefined_value
-         GHV    = undefined_value
-         IRB    = FIRA
-         SHB    = FSH
-         EVB    = FGEV
-         GHB    = SSOIL
-         TR     = undefined_value
-         EVC    = undefined_value
-         CHLEAF = undefined_value
-         CHUC   = undefined_value
-         CHV2   = undefined_value
-         FCEV   = undefined_value
-         FCTR   = undefined_value
-         Z0WRF  = 0.002
-         QFX(I,J) = ESOIL
-         LH (I,J) = FGEV
-         ALBSND = undefined_value
-         ALBSNI = undefined_value
-
-      ELSE
-         ICE=0 ! Neither sea ice or land ice.
-
-         if (crocus_opt /= 0 .and. GLACINFOH == 1) then
-            IF (PLAI .lt. -1000) THEN
-               PLAI = 0.5            ! trude test. Glacier points does not have a LAI value (-1e+36). Give LAI a value.
-            endif
-            IF (TAH .lt. -1000) THEN
-               TAH = 273.2           ! trude test. Glacier points does not have a TAH value (-1e+36). Give TAH a value after glaicer has melted.
-            endif
-            IF (EAH .lt. -1000) THEN
-               EAH = 750             ! trude test. Glacier points does not have a EAH value (-1e+36). Give EAH a value  after glaicer has melted.
-            endif
-            IF (FWET .lt. -1000) THEN
-               FWET = 0.05           ! trude test. Glacier points does not have a FWET value (-1e+36). Give FWET a value  after glaicer has melted.
-            endif
-            IF (CANLIQ .lt. -1000) THEN
-               CANLIQ = 0.05         ! trude test. Glacier points does not have a CANLIQ value (-1e+36). Give CANLIQ a value  after glaicer has melted.
-            endif
-            IF (CANICE .lt. -1000) THEN
-               CANICE = 0.00         ! trude test. Glacier points does not have a CANICE value (-1e+36). Give CANICE a value  after glaicer has melted.
-            endif
-            IF (TV .lt. -1000) THEN
-               TV = T_ML +0.5        ! trude test. Glacier points does not have a TV value (-1e+36). Give TV a value  after glaicer has melted.
-            endif
-            IF (TG .le. -1000) THEN
-               TG = T_ML +1.         ! trude test. Glacier points does not have a TG value (-1e+36). Give TG a value  after glaicer has melted.
-            endif
-            ! IF (ZSNSO(1) .le. -1000) THEN
-            !    ZSNSO(:) = 0.       ! trude test. Glacier points does not have a ZSNSO(1) value (-1e+36). Give ZSNSO(1) a value  after glaicer has melted.
-            ! endif
-            ! next varables could probably be defined from input somewhere
-            IF (ZWT .lt. -1000) THEN
-               ZWT = 2.5             ! trude test. Glacier points does not have a LAI value (-1e+36). Give LAI a value.
-            endif
-            IF (WA .lt. -1000) THEN
-               WA = 4900.            ! trude test. Glacier points does not have a LAI value (-1e+36). Give LAI a value.
-            endif
-            IF (WT .lt. -1000) THEN
-               WT = 4900.            ! trude test. Glacier points does not have a LAI value (-1e+36). Give LAI a value.
-            endif
-            IF (WSLAKE .lt. -1000) THEN
-               WSLAKE = 0.           ! trude test. Glacier points does not have a LAI value (-1e+36). Give LAI a value.
-            endif
-            IF (LFMASS .lt. -1000) THEN
-               LFMASS = 6.68219      ! trude test. Glacier points does not have a LAI value (-1e+36). Give LAI a value.
-            endif
-            IF (RTMASS .lt. -1000) THEN
-               RTMASS = 500.         ! trude test. Glacier points does not have a LAI value (-1e+36). Give LAI a value.
-            endif
-            IF (STMASS .lt. -1000) THEN
-               STMASS = 17.82        ! trude test. Glacier points does not have a LAI value (-1e+36). Give LAI a value.
-            endif
-            IF (WOOD .lt. -1000) THEN
-               WOOD = 500.           ! trude test. Glacier points does not have a LAI value (-1e+36). Give LAI a value.
-            endif
-            IF (STBLCP .lt. -1000) THEN
-               STBLCP = 1000.        ! trude test. Glacier points does not have a LAI value (-1e+36). Give LAI a value.
-            endif
-            IF (FASTCP .lt. -1000) THEN
-               FASTCP = 1000.        ! trude test. Glacier points does not have a LAI value (-1e+36). Give LAI a value.
-            endif
-            IF (PSAI .lt. -1000) THEN
-               PSAI = 0.49           ! trude test. Glacier points does not have a LAI value (-1e+36). Give LAI a value.
-            endif
-         end if ! crocus_opt /= 0
-
-
-         CALL NOAHMP_SFLX (parameters, &
-            I       , J       , LAT     , YEARLEN , JULIAN  , COSZ    , & ! IN : Time/Space-related
-            DT      , DX      , DZ8W1D  , NSOIL   , ZSOIL   , NSNOW   , & ! IN : Model configuration
-            FVEG    , FVGMAX  , VEGTYP  , ICE     , IST     , CROPTYPE, & ! IN : Vegetation/Soil characteristics
-            SMCEQ   ,                                                   & ! IN : Vegetation/Soil characteristics
-            T_ML    , P_ML    , PSFC    , U_ML    , V_ML    , Q_ML    , & ! IN : Forcing
-            QC      , SWDN    , LWDN    ,                               & ! IN : Forcing
-	    PRCPCONV, PRCPNONC, PRCPSHCV, PRCPSNOW, PRCPGRPL, PRCPHAIL, & ! IN : Forcing
-            TBOT    , CO2PP   , O2PP    , FOLN    , FICEOLD , Z_ML    , & ! IN : Forcing
-            ALBOLD  , SNEQVO  ,                                         & ! IN/OUT :
-            STC     , SMH2O   , SMC     , TAH     , EAH     , FWET    , & ! IN/OUT :
-            CANLIQ  , CANICE  , TV      , TG    , QSFC1D, QSNOW, QRAIN, & ! IN/OUT :
-            ISNOW   , ZSNSO   , SNDPTH  , SWE     , SNICE   , SNLIQ   , & ! IN/OUT :
-            ZWT     , WA      , WT      , WSLAKE  , LFMASS  , RTMASS  , & ! IN/OUT :
-            STMASS  , WOOD    , STBLCP  , FASTCP  , PLAI    , PSAI    , & ! IN/OUT :
-            CM      , CH      , TAUSS   ,                               & ! IN/OUT :
-            GRAIN   , GDD     , PGS     ,                               & ! IN/OUT
-            SMCWTD  ,DEEPRECH , RECH    ,                               & ! IN/OUT :
-            Z0WRF   ,                                                   &
-            FSA     , FSR     , FIRA    , FSH     , SSOIL   , FCEV    , & ! OUT :
-            FGEV    , FCTR    , ECAN    , ETRAN   , ESOIL   , TRAD    , & ! OUT :
-            TGB     , TGV     , T2MV    , T2MB    , Q2MV    , Q2MB    , & ! OUT :
-            RUNSF   , RUNSB   , APAR    , PSN     , SAV     , SAG     , & ! OUT :
-            FSNO    , NEE     , GPP     , NPP     , FVEGMP  , SALB    , & ! OUT :
-            QSNBOT  , PONDING , PONDING1, PONDING2, RSSUN   , RSSHA   , & ! OUT :
-            ALBSND  , ALBSNI  ,                                         & ! OUT :
-            BGAP    , WGAP    , CHV     , CHB     , EMISSI  ,           & ! OUT :
-            SHG     , SHC     , SHB     , EVG     , EVB     , GHV     , & ! OUT :
-	    GHB     , IRG     , IRC     , IRB     , TR      , EVC     , & ! OUT :
-	    CHLEAF  , CHUC    , CHV2    , CHB2    , FPICE   , PAHV    , &
-            PAHG    , PAHB    , PAH     , LAISUN  , LAISHA  , RB        &
-#ifdef WRF_HYDRO
-            , sfcheadrt(i,j)                               &
-#endif
-            )            ! OUT :
-
-            QFX(I,J) = ECAN + ESOIL + ETRAN
-            LH       (I,J)                = FCEV + FGEV + FCTR
-
-   ENDIF ! glacial split ends
-
-#ifdef WRF_HYDRO
-
-!---LPR Attention: lpr added this part 2013-09-04 below to avoid restart NaN values----
-!----------------- which may cause the RAPID crash--------------------------
-!yw    if(isnan(RUNSF)) then
-     if((RUNSF+1.0) .eq. RUNSF) then
-         RUNSF   = 0
-         RUNSB   = 0
-     endif
-
-!----lpr add end------------------------------------------------------------------------
-
-!AD_CHANGE: Glacier cells can produce small negative subsurface runoff for mass balance.
-!           This will crash channel routing, so only pass along positive runoff.
-
-     if((RUNSF+1.0) .eq. RUNSF) then
-         RUNSF   = 0
-         RUNSB   = 0
-#ifdef HYDRO_D
-        print*, "Warning: NAN found from RUNSF and set to 0."
-#endif
-     endif
-
-            soldrain(i,j) = max(RUNSB*dt, 0.)        !mm , underground runoff
-            INFXSRT(i,j) = RUNSF*dt        !mm , surface runoff
-
-#endif
-
-
-! INPUT/OUTPUT
-
-             TSK      (I,J)                = TRAD
-             HFX      (I,J)                = FSH
-             GRDFLX   (I,J)                = SSOIL
-	     SMSTAV   (I,J)                = 0.0  ! [maintained as Noah consistency]
-             SMSTOT   (I,J)                = 0.0  ! [maintained as Noah consistency]
-             SFCRUNOFF(I,J)                = SFCRUNOFF(I,J) + RUNSF * DT
-             UDRUNOFF (I,J)                = UDRUNOFF(I,J)  + RUNSB * DT
-#ifdef WRF_HYDRO
-             if(present(ACCPRCP)) ACCPRCP  (I,J)                = ACCPRCP(I,J) + PRCP * DT
-             if(present(ACCECAN)) ACCECAN  (I,J)                = ACCECAN(I,J) + ECAN * DT
-             if(present(ACCETRAN)) ACCETRAN (I,J)                = ACCETRAN(I,J) + ETRAN * DT
-             if(present(ACCEDIR)) ACCEDIR  (I,J)                = ACCEDIR(I,J) + ESOIL * DT
-
-	     ! Top 2 layer soil saturation
-             if(present(SOILSAT_TOP)) SOILSAT_TOP (I,J)           = SUM(SMC(1:2) * DZS(1:2)) / SUM(parameters%smcmax(1:2) * DZS(1:2))
-	     ! Soil column integrated soil saturation
-             if(present(SOILSAT)) SOILSAT (I,J)  = SUM(SMC(1:NSOIL) * DZS(1:NSOIL)) / SUM(parameters%smcmax(1:NSOIL) * DZS(1:NSOIL))
-	     ! Soil column integrated soil ice fraction
-	     if(present(SOILICE)) SOILICE (I,J)  = 1. - ( SUM(SMH2O(1:NSOIL) * DZS(1:NSOIL)) / SUM(SMC(1:NSOIL) * DZS(1:NSOIL)) )
-             ! Snowpack average temperature (weighted by layer mass)
-             if (present(SNOWT_AVG)) then
-		if ( SUM(SNICE(-NSNOW+1:0) + SNLIQ(-NSNOW+1:0)) .gt. 0 ) then
-		  SNOWT_AVG (I,J)  = SUM(STC(-NSNOW+1:0) * (SNICE(-NSNOW+1:0) + SNLIQ(-NSNOW+1:0))) / SUM(SNICE(-NSNOW+1:0) + SNLIQ(-NSNOW+1:0))
-		else
-		  SNOWT_AVG (I,J) = undefined_value
-		endif
-	     endif
-#endif
-             IF ( SALB > -999 ) THEN
-                ALBEDO(I,J)                = SALB
-             ENDIF
-             SNOWC    (I,J)                = FSNO
-             SMOIS    (I,      1:NSOIL,J)  = SMC   (      1:NSOIL)
-             SH2O     (I,      1:NSOIL,J)  = SMH2O (      1:NSOIL)
-             TSLB     (I,      1:NSOIL,J)  = STC   (      1:NSOIL)
-             SNOW     (I,J)                = SWE
-             SNOWH    (I,J)                = SNDPTH
-             CANWAT   (I,J)                = CANLIQ + CANICE
-             ACSNOW   (I,J)                = ACSNOW(I,J) + PRCP*DT * FPICE ! mm
-             ACSNOM   (I,J)                = ACSNOM(I,J) + QSNBOT*DT + PONDING + PONDING1 + PONDING2
-             EMISS    (I,J)                = EMISSI
-             QSFC     (I,J)                = QSFC1D
-
-             ISNOWXY  (I,J)                = ISNOW
-             TVXY     (I,J)                = TV
-             TGXY     (I,J)                = TG
-             CANLIQXY (I,J)                = CANLIQ
-             CANICEXY (I,J)                = CANICE
-             EAHXY    (I,J)                = EAH
-             TAHXY    (I,J)                = TAH
-             CMXY     (I,J)                = CM
-             CHXY     (I,J)                = CH
-             FWETXY   (I,J)                = FWET
-             SNEQVOXY (I,J)                = SNEQVO
-             ALBOLDXY (I,J)                = ALBOLD
-             QSNOWXY  (I,J)                = QSNOW
-             QRAINXY  (I,J)                = QRAIN
-             WSLAKEXY (I,J)                = WSLAKE
-             ZWTXY    (I,J)                = ZWT
-             WAXY     (I,J)                = WA
-             WTXY     (I,J)                = WT
-             TSNOXY   (I,-NSNOW+1:    0,J) = STC   (-NSNOW+1:    0)
-             ZSNSOXY  (I,-NSNOW+1:NSOIL,J) = ZSNSO (-NSNOW+1:NSOIL)
-             SNICEXY  (I,-NSNOW+1:    0,J) = SNICE (-NSNOW+1:    0)
-             SNLIQXY  (I,-NSNOW+1:    0,J) = SNLIQ (-NSNOW+1:    0)
-             LFMASSXY (I,J)                = LFMASS
-             RTMASSXY (I,J)                = RTMASS
-             STMASSXY (I,J)                = STMASS
-             WOODXY   (I,J)                = WOOD
-             STBLCPXY (I,J)                = STBLCP
-             FASTCPXY (I,J)                = FASTCP
-             XLAIXY   (I,J)                = PLAI
-             XSAIXY   (I,J)                = PSAI
-             TAUSSXY  (I,J)                = TAUSS
-
-! OUTPUT
-
-             Z0       (I,J)                = Z0WRF
-             ZNT      (I,J)                = Z0WRF
-             T2MVXY   (I,J)                = T2MV
-             T2MBXY   (I,J)                = T2MB
-             Q2MVXY   (I,J)                = Q2MV/(1.0 - Q2MV)  ! specific humidity to mixing ratio
-             Q2MBXY   (I,J)                = Q2MB/(1.0 - Q2MB)  ! consistent with registry def of Q2
-             TRADXY   (I,J)                = TRAD
-             NEEXY    (I,J)                = NEE
-             GPPXY    (I,J)                = GPP
-             NPPXY    (I,J)                = NPP
-             FVEGXY   (I,J)                = FVEGMP
-             RUNSFXY  (I,J)                = RUNSF
-             RUNSBXY  (I,J)                = RUNSB
-             ECANXY   (I,J)                = ECAN
-             EDIRXY   (I,J)                = ESOIL
-             ETRANXY  (I,J)                = ETRAN
-             FSAXY    (I,J)                = FSA
-             FIRAXY   (I,J)                = FIRA
-             APARXY   (I,J)                = APAR
-             PSNXY    (I,J)                = PSN
-             SAVXY    (I,J)                = SAV
-             SAGXY    (I,J)                = SAG
-             RSSUNXY  (I,J)                = RSSUN
-             RSSHAXY  (I,J)                = RSSHA
-             IF(SWE > 0.0) THEN
-               ALBSNDXY (I,:,J)            = ALBSND   !snow albedo (direct)
-               ALBSNIXY (I,:,J)            = ALBSNI   !snow albedo (diffuse)
-             ELSE
-               ALBSNDXY (I,:,J)            = 0.0   !snow albedo (direct)
-               ALBSNIXY (I,:,J)            = 0.0   !snow albedo (diffuse)
-             ENDIF
-             BGAPXY   (I,J)                = BGAP
-             WGAPXY   (I,J)                = WGAP
-             TGVXY    (I,J)                = TGV
-             TGBXY    (I,J)                = TGB
-             CHVXY    (I,J)                = CHV
-             CHBXY    (I,J)                = CHB
-             IRCXY    (I,J)                = IRC
-             IRGXY    (I,J)                = IRG
-             SHCXY    (I,J)                = SHC
-             SHGXY    (I,J)                = SHG
-             EVGXY    (I,J)                = EVG
-             GHVXY    (I,J)                = GHV
-             IRBXY    (I,J)                = IRB
-             SHBXY    (I,J)                = SHB
-             EVBXY    (I,J)                = EVB
-             GHBXY    (I,J)                = GHB
-             TRXY     (I,J)                = TR
-             EVCXY    (I,J)                = EVC
-             CHLEAFXY (I,J)                = CHLEAF
-             CHUCXY   (I,J)                = CHUC
-             CHV2XY   (I,J)                = CHV2
-             CHB2XY   (I,J)                = CHB2
-             RECHXY   (I,J)                = RECHXY(I,J) + RECH*1.E3 !RECHARGE TO THE WATER TABLE
-             DEEPRECHXY(I,J)               = DEEPRECHXY(I,J) + DEEPRECH
-             SMCWTDXY(I,J)                 = SMCWTD
-
-             if (crocus_opt /= 0) then
-                PSNOWSWEXY(I,1:act_level,J)   = ZP_SNOWSWE(1,1:act_level)
-                PSNOWRHOXY(I,1:act_level,J)   = ZP_SNOWRHO(1,1:act_level)
-                PSNOWHEATXY(I,1:act_level,J)  = ZP_SNOWHEAT(1,1:act_level)
-                PSNOWGRAN1XY(I,1:act_level,J) = ZP_SNOWGRAN1(1,1:act_level)
-                PSNOWGRAN2XY(I,1:act_level,J) = ZP_SNOWGRAN2(1,1:act_level)
-                PSNOWHISTXY(I,1:act_level,J)  = ZP_SNOWHIST(1,1:act_level)
-                PSNOWAGEXY(I,1:act_level,J)   = ZP_SNOWAGE(1,1:act_level)
-                PSNOWLIQXY(I,1:act_level,J)   = ZP_SNOWLIQ(1,1:act_level)
-                PSNOWTEMPXY(I,1:act_level,J)  = ZP_SNOWTEMP(1,1:act_level)
-                PSNOWDZXY(I,1:act_level,J)    = ZP_SNOWDZ(1,1:act_level)
-
-                PSNOWALBXY(I,J)     = ZP_SNOWALB(1)
-                PSNOWTHRUFALXY(I,J) = ZP_THRUFAL(1)*DT
-                FLOW_ICE(I,J)       = FLOW_ICE(I,J)+ZFLOW_ICE(1)*DT
-                FLOW_SNOW(I,J)      = FLOW_SNOW(I,J)+ZFLOW_SNOW(1)*DT
-                PSNOWHEIGHTXY(I,J)  = sum(PSNOWDZXY(I,:,J))
-                PSNOWTOTSWEXY(I,J)  = sum(PSNOWSWEXY(I,:,J))
-
-                if (GLACINFO(I,J).eq.1 .and. PSNOWHEIGHTXY(I,J).gt.0) then
-                   ALBEDO   (I,J) = ZP_SNOWALB(1)
-                   SNOW     (I,J) = PSNOWTOTSWEXY(I,J)
-                   SNOWH    (I,J) = PSNOWHEIGHTXY(I,J)
-                   ACSNOM   (I,J) = FLOW_ICE(I,J)+FLOW_SNOW(I,J)
-                   CANWAT   (I,J) = 0.
-#ifdef WRF_HYDRO
-                   if(present(ACCETRAN)) ACCETRAN(I,J) = 0.
-                   if(present(ACCECAN))  ACCECAN(I,J)  = 0.
-                   if(present(ACCEDIR))  ACCEDIR(I,J)  = ACCEDIR(I,J) + (zp_evap(1)*DT) - (ESOIL*DT)
-                   if(present(SOILSAT_TOP)) SOILSAT_TOP (I,J) = undefined_value
-                   if(present(SOILSAT))   SOILSAT(I,J) = undefined_value
-#endif
-                endif
-             end if ! crocus_opt /= 0
-          ENDIF                                                         ! endif of land-sea test
-      ENDDO ILOOP                                                       ! of I loop
-   ENDDO JLOOP                                                          ! of J loop
 
 !------------------------------------------------------
   END SUBROUTINE noahmplsm
 !------------------------------------------------------
 
+!------------------------------------------------------------------------------------------
+! Per-column Noah-MP physics for the OpenMP target GPU path.
+! Per-column scratch storage is local to this routine (instead of a large
+! private(...) clause on the kernel), avoiding the NVHPC 25.9 implicit
+! argument-descriptor problem for the very large Noah-MP argument list.
+!------------------------------------------------------------------------------------------
+  SUBROUTINE NOAHMP_COLUMN_GPU(I, J, ZSOIL, YEARLEN, IPRINT, ims, ime, jms, jme, kms, kme, kts, &
+                 kte, ACCECAN, ACCEDIR, ACCETRAN, ACCPRCP, ACSNOM, ACSNOW, ALBEDO, ALBOLDXY, &
+                 ALBSNDXY, ALBSNIXY, APARXY, AXAJ_2D, BEXP_3D, BGAPXY, BXAJ_2D, CANICEXY, CANLIQXY, &
+                 CANWAT, CHB2XY, CHBXY, CHLEAFXY, CHUCXY, CHV2XY, CHVXY, CHXY, CMXY, COSZIN, &
+                 CWPVT_2D, DEEPRECHXY, DKSAT_3D, DT, DWSAT_3D, DX, DZ8W, DZS, EAHXY, ECANXY, &
+                 EDIRXY, EMISS, ETRANXY, EVBXY, EVCXY, EVGXY, FASTCPXY, FIRAXY, FSAXY, FVEGXY, &
+                 FWETXY, GHBXY, GHVXY, GLW, GPPXY, GRDFLX, HFX, HVT_2D, IMPERV_2D, INFXSRT, &
+                 IOPT_IMPERV, IRBXY, IRCXY, IRGXY, ISLTYP, ISNOWXY, IVGTYP, JULIAN, LFMASSXY, LH, &
+                 MFSNO_2D, MP_2D, MP_GRAUP, MP_HAIL, MP_RAINC, MP_RAINNC, MP_SHCV, MP_SNOW, NEEXY, &
+                 NPPXY, NSOIL, P8W3D, PRECIP_IN, PSISAT_3D, PSNXY, Q2MBXY, Q2MVXY, QFX, QRAINXY, &
+                 QSFC, QSNOWXY, QUARTZ_3D, QV3D, RECHXY, REFDK_2D, REFKDT_2D, RSSHAXY, RSSUNXY, &
+                 RSURFEXP_2D, RSURFSNOW_2D, RTMASSXY, RUNSBXY, RUNSFXY, SAGXY, SAVXY, SCAMAX_2D, &
+                 sfcheadrt, SFCRUNOFF, SH2O, SHBXY, SHCXY, SHGXY, SLOPE_2D, SMCDRY_3D, SMCMAX_3D, &
+                 SMCREF_3D, SMCWLT_3D, SMCWTDXY, SMOIS, SMOISEQ, SMSTAV, SMSTOT, SNEQVOXY, SNICEXY, &
+                 SNLIQXY, SNOW, SNOWC, SNOWH, SNOWRETFAC_2D, SNOWT_AVG, SOILICE, SOILSAT, &
+                 SOILSAT_TOP, soldrain, SR, SSI_2D, STBLCPXY, STMASSXY, SWDOWN, T2MBXY, T2MVXY, &
+                 T3D, TAHXY, TAU0_2D, TAUSSXY, TGBXY, TGVXY, TGXY, TMN, TRADXY, TRXY, TSK, TSLB, &
+                 TSNOXY, TVXY, U_PHY, UDRUNOFF, V_PHY, VCMX25_2D, VEGFRA, VEGMAX, WAXY, WGAPXY, &
+                 WOODXY, WSLAKEXY, WTXY, XICE, XICE_THRES, XLAIXY, XLAND, XLATIN, XSAIXY, XXAJ_2D, &
+                 Z0, ZNT, ZSNSOXY, ZWTXY)
+!$omp declare target
+    USE MODULE_SF_NOAHMPLSM
+    USE NOAHMP_TABLES, ONLY: ISICE_TABLE, CO2_TABLE, O2_TABLE, HVB_TABLE, HVT_TABLE
+    IMPLICIT NONE
+    INTEGER, INTENT(IN) :: I, J
+    INTEGER, INTENT(IN) :: ims, ime, jms, jme, kms, kme, kts, kte
+    INTEGER, INTENT(IN) :: NSOIL, YEARLEN
+    REAL,    INTENT(IN) :: DT, DX, XICE_THRES, JULIAN
+    REAL,    DIMENSION(1:NSOIL), INTENT(IN) :: ZSOIL
+    LOGICAL, INTENT(IN) :: IPRINT
+    REAL,    DIMENSION( ims:ime,          jms:jme ), INTENT(IN   ) ::  COSZIN    ! cosine zenith angle
+    REAL,    DIMENSION( ims:ime,          jms:jme ), INTENT(IN   ) ::  XLATIN    ! latitude [rad]
+    REAL,    DIMENSION( ims:ime, kms:kme, jms:jme ), INTENT(IN   ) ::  DZ8W      ! thickness of atmo layers [m]
+    REAL,    DIMENSION(1:nsoil),                     INTENT(IN   ) ::  DZS       ! thickness of soil layers [m]
+    INTEGER, DIMENSION( ims:ime,          jms:jme ), INTENT(IN   ) ::  IVGTYP    ! vegetation type
+    INTEGER, DIMENSION( ims:ime,          jms:jme ), INTENT(IN   ) ::  ISLTYP    ! soil type
+    REAL,    DIMENSION( ims:ime,          jms:jme ), INTENT(IN   ) ::  VEGFRA    ! vegetation fraction []
+    REAL,    DIMENSION( ims:ime ,         jms:jme ), INTENT(IN   ) ::  VEGMAX    ! annual max vegetation fraction []
+    REAL,    DIMENSION( ims:ime,          jms:jme ), INTENT(IN   ) ::  TMN       ! deep soil temperature [K]
+    REAL,    DIMENSION( ims:ime,          jms:jme ), INTENT(IN   ) ::  XLAND     ! =2 ocean; =1 land/seaice
+    REAL,    DIMENSION( ims:ime,          jms:jme ), INTENT(IN   ) ::  XICE      ! fraction of grid that is seaice
+    INTEGER,                                         INTENT(IN   ) ::  IOPT_IMPERV !imperviousness infiltration adjustment (0->none; 1->total;
+    REAL,    DIMENSION( ims:ime, kms:kme, jms:jme ), INTENT(IN   ) ::  T3D       ! 3D atmospheric temperature valid at mid-levels [K]
+    REAL,    DIMENSION( ims:ime, kms:kme, jms:jme ), INTENT(IN   ) ::  QV3D      ! 3D water vapor mixing ratio [kg/kg_dry]
+    REAL,    DIMENSION( ims:ime, kms:kme, jms:jme ), INTENT(IN   ) ::  U_PHY     ! 3D U wind component [m/s]
+    REAL,    DIMENSION( ims:ime, kms:kme, jms:jme ), INTENT(IN   ) ::  V_PHY     ! 3D V wind component [m/s]
+    REAL,    DIMENSION( ims:ime,          jms:jme ), INTENT(IN   ) ::  SWDOWN    ! solar down at surface [W m-2]
+    REAL,    DIMENSION( ims:ime,          jms:jme ), INTENT(IN   ) ::  GLW       ! longwave down at surface [W m-2]
+    REAL,    DIMENSION( ims:ime, kms:kme, jms:jme ), INTENT(IN   ) ::  P8W3D     ! 3D pressure, valid at interface [Pa]
+    REAL,    DIMENSION( ims:ime,          jms:jme ), INTENT(IN   ) ::  PRECIP_IN ! total input precipitation [mm]
+    REAL,    DIMENSION( ims:ime,          jms:jme ), INTENT(IN   ) ::  SR        ! frozen precipitation ratio [-]
+    REAL,    DIMENSION( ims:ime,          jms:jme ), INTENT(IN   ), OPTIONAL ::  MP_RAINC  ! convective precipitation entering land model [mm] ! MB/AN : v3.7
+    REAL,    DIMENSION( ims:ime,          jms:jme ), INTENT(IN   ), OPTIONAL ::  MP_RAINNC ! large-scale precipitation entering land model [mm]! MB/AN : v3.7
+    REAL,    DIMENSION( ims:ime,          jms:jme ), INTENT(IN   ), OPTIONAL ::  MP_SHCV   ! shallow conv precip entering land model [mm]      ! MB/AN : v3.7
+    REAL,    DIMENSION( ims:ime,          jms:jme ), INTENT(IN   ), OPTIONAL ::  MP_SNOW   ! snow precipitation entering land model [mm]       ! MB/AN : v3.7
+    REAL,    DIMENSION( ims:ime,          jms:jme ), INTENT(IN   ), OPTIONAL ::  MP_GRAUP  ! graupel precipitation entering land model [mm]    ! MB/AN : v3.7
+    REAL,    DIMENSION( ims:ime,          jms:jme ), INTENT(IN   ), OPTIONAL ::  MP_HAIL   ! hail precipitation entering land model [mm]       ! MB/AN : v3.7
+    REAL,    DIMENSION( ims:ime,          jms:jme ), INTENT(INOUT) ::  sfcheadrt,INFXSRT,soldrain   ! for WRF-Hydro
+    REAL,    DIMENSION( ims:ime, 1:nsoil, jms:jme ), INTENT(IN) ::  BEXP_3D   ! C-H B exponent
+    REAL,    DIMENSION( ims:ime, 1:nsoil, jms:jme ), INTENT(IN) ::  SMCDRY_3D ! Soil Moisture Limit: Dry
+    REAL,    DIMENSION( ims:ime, 1:nsoil, jms:jme ), INTENT(IN) ::  SMCWLT_3D ! Soil Moisture Limit: Wilt
+    REAL,    DIMENSION( ims:ime, 1:nsoil, jms:jme ), INTENT(IN) ::  SMCREF_3D ! Soil Moisture Limit: Reference
+    REAL,    DIMENSION( ims:ime, 1:nsoil, jms:jme ), INTENT(IN) ::  SMCMAX_3D ! Soil Moisture Limit: Max
+    REAL,    DIMENSION( ims:ime, 1:nsoil, jms:jme ), INTENT(IN) ::  DKSAT_3D  ! Saturated Soil Conductivity
+    REAL,    DIMENSION( ims:ime, 1:nsoil, jms:jme ), INTENT(IN) ::  DWSAT_3D  ! Saturated Soil Diffusivity
+    REAL,    DIMENSION( ims:ime, 1:nsoil, jms:jme ), INTENT(IN) ::  PSISAT_3D ! Saturated Matric Potential
+    REAL,    DIMENSION( ims:ime, 1:nsoil, jms:jme ), INTENT(IN) ::  QUARTZ_3D ! Soil quartz content
+    REAL,    DIMENSION( ims:ime, jms:jme ), INTENT(IN)          ::  REFDK_2D  ! Reference Soil Conductivity
+    REAL,    DIMENSION( ims:ime, jms:jme ), INTENT(IN)          ::  REFKDT_2D ! Soil Infiltration Parameter
+    REAL,    DIMENSION( ims:ime, jms:jme ), INTENT(IN)          ::  SLOPE_2D  ! Soil Drainage Parameter
+    REAL,    DIMENSION( ims:ime, jms:jme ), INTENT(IN)          ::  CWPVT_2D  ! Canopy wind parameter
+    REAL,    DIMENSION( ims:ime, jms:jme ), INTENT(IN)          ::  VCMX25_2D ! VCmax at 25C
+    REAL,    DIMENSION( ims:ime, jms:jme ), INTENT(IN)          ::  MP_2D     ! Slope of Ball-Berry rs-P relationship
+    REAL,    DIMENSION( ims:ime, jms:jme ), INTENT(IN)          ::  HVT_2D    ! Canopy Height
+    REAL,    DIMENSION( ims:ime, jms:jme ), INTENT(IN)          ::  MFSNO_2D  ! Snow cover m parameter
+    REAL,    DIMENSION( ims:ime, jms:jme ), INTENT(IN)          ::  RSURFEXP_2D ! exponent in the shape parameter for soil resistance option 1
+    REAL,    DIMENSION( ims:ime, jms:jme ), INTENT(IN)          ::  AXAJ_2D   ! Xinanjiang: Tension water distribution inflection parameter [-]
+    REAL,    DIMENSION( ims:ime, jms:jme ), INTENT(IN)          ::  BXAJ_2D   ! Xinanjiang: Tension water distribution shape parameter [-]
+    REAL,    DIMENSION( ims:ime, jms:jme ), INTENT(IN)          ::  XXAJ_2D   ! Xinanjiang: Free water distribution shape parameter [-]
+    REAL,    DIMENSION( ims:ime, jms:jme ), INTENT(IN)          ::  IMPERV_2D ! impervious fraction
+    REAL,    DIMENSION( ims:ime, jms:jme ), INTENT(IN)          ::  SSI_2D         ! liquid water holding capacity for snowpack (m3/m3)
+    REAL,    DIMENSION( ims:ime, jms:jme ), INTENT(IN)          ::  SNOWRETFAC_2D  ! snowpack water release timescale factor (1/s)
+    REAL,    DIMENSION( ims:ime, jms:jme ), INTENT(IN)          ::  TAU0_2D        ! tau0 from Yang97 eqn. 10a
+    REAL,    DIMENSION( ims:ime, jms:jme ), INTENT(IN)          ::  RSURFSNOW_2D   ! surface resistence for snow [s/m]
+    REAL,    DIMENSION( ims:ime, jms:jme ), INTENT(IN)          ::  SCAMAX_2D      ! max fractional snow covered area (0.0-1.0)
+    REAL,    DIMENSION( ims:ime,          jms:jme ), INTENT(INOUT) ::  TSK       ! surface radiative temperature [K]
+    REAL,    DIMENSION( ims:ime,          jms:jme ), INTENT(INOUT) ::  HFX       ! sensible heat flux [W m-2]
+    REAL,    DIMENSION( ims:ime,          jms:jme ), INTENT(INOUT) ::  QFX       ! latent heat flux [kg s-1 m-2]
+    REAL,    DIMENSION( ims:ime,          jms:jme ), INTENT(INOUT) ::  LH        ! latent heat flux [W m-2]
+    REAL,    DIMENSION( ims:ime,          jms:jme ), INTENT(INOUT) ::  GRDFLX    ! ground/snow heat flux [W m-2]
+    REAL,    DIMENSION( ims:ime,          jms:jme ), INTENT(INOUT) ::  SMSTAV    ! soil moisture avail. [not used]
+    REAL,    DIMENSION( ims:ime,          jms:jme ), INTENT(INOUT) ::  SMSTOT    ! total soil water [mm][not used]
+    REAL,    DIMENSION( ims:ime,          jms:jme ), INTENT(INOUT) ::  SFCRUNOFF ! accumulated surface runoff [m]
+    REAL,    DIMENSION( ims:ime,          jms:jme ), INTENT(INOUT) ::  UDRUNOFF  ! accumulated sub-surface runoff [m]
+    REAL,    DIMENSION( ims:ime,          jms:jme ), INTENT(INOUT) ::  ALBEDO    ! total grid albedo []
+    REAL,    DIMENSION( ims:ime,          jms:jme ), INTENT(INOUT) ::  SNOWC     ! snow cover fraction []
+    REAL,    DIMENSION( ims:ime, 1:nsoil, jms:jme ), INTENT(INOUT) ::  SMOIS     ! volumetric soil moisture [m3/m3]
+    REAL,    DIMENSION( ims:ime, 1:nsoil, jms:jme ), INTENT(INOUT) ::  SH2O      ! volumetric liquid soil moisture [m3/m3]
+    REAL,    DIMENSION( ims:ime, 1:nsoil, jms:jme ), INTENT(INOUT) ::  TSLB      ! soil temperature [K]
+    REAL,    DIMENSION( ims:ime,          jms:jme ), INTENT(INOUT) ::  SNOW      ! snow water equivalent [mm]
+    REAL,    DIMENSION( ims:ime,          jms:jme ), INTENT(INOUT) ::  SNOWH     ! physical snow depth [m]
+    REAL,    DIMENSION( ims:ime,          jms:jme ), INTENT(INOUT) ::  CANWAT    ! total canopy water + ice [mm]
+    REAL,    DIMENSION( ims:ime,          jms:jme ), INTENT(INOUT) ::  ACSNOM    ! accumulated snow melt leaving pack
+    REAL,    DIMENSION( ims:ime,          jms:jme ), INTENT(INOUT) ::  ACSNOW    ! accumulated snow on grid
+    REAL,    DIMENSION( ims:ime,          jms:jme ), INTENT(INOUT) ::  EMISS     ! surface bulk emissivity
+    REAL,    DIMENSION( ims:ime,          jms:jme ), INTENT(INOUT) ::  QSFC      ! bulk surface specific humidity
+    REAL,    DIMENSION( ims:ime,          jms:jme ), INTENT(INOUT) ::  Z0        ! combined z0 sent to coupled model
+    REAL,    DIMENSION( ims:ime,          jms:jme ), INTENT(INOUT) ::  ZNT       ! combined z0 sent to coupled model
+    INTEGER, DIMENSION( ims:ime,          jms:jme ), INTENT(INOUT) ::  ISNOWXY   ! actual no. of snow layers
+    REAL,    DIMENSION( ims:ime,          jms:jme ), INTENT(INOUT) ::  TVXY      ! vegetation leaf temperature
+    REAL,    DIMENSION( ims:ime,          jms:jme ), INTENT(INOUT) ::  TGXY      ! bulk ground surface temperature
+    REAL,    DIMENSION( ims:ime,          jms:jme ), INTENT(INOUT) ::  CANICEXY  ! canopy-intercepted ice (mm)
+    REAL,    DIMENSION( ims:ime,          jms:jme ), INTENT(INOUT) ::  CANLIQXY  ! canopy-intercepted liquid water (mm)
+    REAL,    DIMENSION( ims:ime,          jms:jme ), INTENT(INOUT) ::  EAHXY     ! canopy air vapor pressure (pa)
+    REAL,    DIMENSION( ims:ime,          jms:jme ), INTENT(INOUT) ::  TAHXY     ! canopy air temperature (k)
+    REAL,    DIMENSION( ims:ime,          jms:jme ), INTENT(INOUT) ::  CMXY      ! bulk momentum drag coefficient
+    REAL,    DIMENSION( ims:ime,          jms:jme ), INTENT(INOUT) ::  CHXY      ! bulk sensible heat exchange coefficient
+    REAL,    DIMENSION( ims:ime,          jms:jme ), INTENT(INOUT) ::  FWETXY    ! wetted or snowed fraction of the canopy (-)
+    REAL,    DIMENSION( ims:ime,          jms:jme ), INTENT(INOUT) ::  SNEQVOXY  ! snow mass at last time step(mm h2o)
+    REAL,    DIMENSION( ims:ime,          jms:jme ), INTENT(INOUT) ::  ALBOLDXY  ! snow albedo at last time step (-)
+    REAL,    DIMENSION( ims:ime,          jms:jme ), INTENT(INOUT) ::  QSNOWXY   ! snowfall on the ground [mm/s]
+    REAL,    DIMENSION( ims:ime,          jms:jme ), INTENT(INOUT) ::  QRAINXY   ! rainfall on the ground [mm/s]
+    REAL,    DIMENSION( ims:ime,          jms:jme ), INTENT(INOUT) ::  WSLAKEXY  ! lake water storage [mm]
+    REAL,    DIMENSION( ims:ime,          jms:jme ), INTENT(INOUT) ::  ZWTXY     ! water table depth [m]
+    REAL,    DIMENSION( ims:ime,          jms:jme ), INTENT(INOUT) ::  WAXY      ! water in the "aquifer" [mm]
+    REAL,    DIMENSION( ims:ime,          jms:jme ), INTENT(INOUT) ::  WTXY      ! groundwater storage [mm]
+    REAL,    DIMENSION( ims:ime,-2:0,     jms:jme ), INTENT(INOUT) ::  TSNOXY    ! snow temperature [K]
+    REAL,    DIMENSION( ims:ime,-2:NSOIL, jms:jme ), INTENT(INOUT) ::  ZSNSOXY   ! snow layer depth [m]
+    REAL,    DIMENSION( ims:ime,-2:0,     jms:jme ), INTENT(INOUT) ::  SNICEXY   ! snow layer ice [mm]
+    REAL,    DIMENSION( ims:ime,-2:0,     jms:jme ), INTENT(INOUT) ::  SNLIQXY   ! snow layer liquid water [mm]
+    REAL,    DIMENSION( ims:ime,          jms:jme ), INTENT(INOUT) ::  LFMASSXY  ! leaf mass [g/m2]
+    REAL,    DIMENSION( ims:ime,          jms:jme ), INTENT(INOUT) ::  RTMASSXY  ! mass of fine roots [g/m2]
+    REAL,    DIMENSION( ims:ime,          jms:jme ), INTENT(INOUT) ::  STMASSXY  ! stem mass [g/m2]
+    REAL,    DIMENSION( ims:ime,          jms:jme ), INTENT(INOUT) ::  WOODXY    ! mass of wood (incl. woody roots) [g/m2]
+    REAL,    DIMENSION( ims:ime,          jms:jme ), INTENT(INOUT) ::  STBLCPXY  ! stable carbon in deep soil [g/m2]
+    REAL,    DIMENSION( ims:ime,          jms:jme ), INTENT(INOUT) ::  FASTCPXY  ! short-lived carbon, shallow soil [g/m2]
+    REAL,    DIMENSION( ims:ime,          jms:jme ), INTENT(INOUT) ::  XLAIXY    ! leaf area index
+    REAL,    DIMENSION( ims:ime,          jms:jme ), INTENT(INOUT) ::  XSAIXY    ! stem area index
+    REAL,    DIMENSION( ims:ime,          jms:jme ), INTENT(INOUT) ::  TAUSSXY   ! snow age factor
+    REAL,    DIMENSION( ims:ime, 1:nsoil, jms:jme ), INTENT(INOUT) ::  SMOISEQ   ! eq volumetric soil moisture [m3/m3]
+    REAL,    DIMENSION( ims:ime,          jms:jme ), INTENT(INOUT) ::  SMCWTDXY  ! soil moisture content in the layer to the water table when deep
+    REAL,    DIMENSION( ims:ime,          jms:jme ), INTENT(INOUT) ::  DEEPRECHXY ! recharge to the water table when deep
+    REAL,    DIMENSION( ims:ime,          jms:jme ), INTENT(INOUT) ::  RECHXY    ! recharge to the water table (diagnostic)
+    REAL,    DIMENSION( ims:ime,          jms:jme ), INTENT(OUT  ) ::  T2MVXY    ! 2m temperature of vegetation part
+    REAL,    DIMENSION( ims:ime,          jms:jme ), INTENT(OUT  ) ::  T2MBXY    ! 2m temperature of bare ground part
+    REAL,    DIMENSION( ims:ime,          jms:jme ), INTENT(OUT  ) ::  Q2MVXY    ! 2m mixing ratio of vegetation part
+    REAL,    DIMENSION( ims:ime,          jms:jme ), INTENT(OUT  ) ::  Q2MBXY    ! 2m mixing ratio of bare ground part
+    REAL,    DIMENSION( ims:ime,          jms:jme ), INTENT(OUT  ) ::  TRADXY    ! surface radiative temperature (k)
+    REAL,    DIMENSION( ims:ime,          jms:jme ), INTENT(OUT  ) ::  NEEXY     ! net ecosys exchange (g/m2/s CO2)
+    REAL,    DIMENSION( ims:ime,          jms:jme ), INTENT(OUT  ) ::  GPPXY     ! gross primary assimilation [g/m2/s C]
+    REAL,    DIMENSION( ims:ime,          jms:jme ), INTENT(OUT  ) ::  NPPXY     ! net primary productivity [g/m2/s C]
+    REAL,    DIMENSION( ims:ime,          jms:jme ), INTENT(OUT  ) ::  FVEGXY    ! Noah-MP vegetation fraction [-]
+    REAL,    DIMENSION( ims:ime,          jms:jme ), INTENT(OUT  ) ::  RUNSFXY   ! surface runoff [mm/s]
+    REAL,    DIMENSION( ims:ime,          jms:jme ), INTENT(OUT  ) ::  RUNSBXY   ! subsurface runoff [mm/s]
+    REAL,    DIMENSION( ims:ime,          jms:jme ), INTENT(OUT  ) ::  ECANXY    ! evaporation of intercepted water (mm/s)
+    REAL,    DIMENSION( ims:ime,          jms:jme ), INTENT(OUT  ) ::  EDIRXY    ! soil surface evaporation rate (mm/s]
+    REAL,    DIMENSION( ims:ime,          jms:jme ), INTENT(OUT  ) ::  ETRANXY   ! transpiration rate (mm/s)
+    REAL,    DIMENSION( ims:ime,          jms:jme ), INTENT(OUT  ) ::  FSAXY     ! total absorbed solar radiation (w/m2)
+    REAL,    DIMENSION( ims:ime,          jms:jme ), INTENT(OUT  ) ::  FIRAXY    ! total net longwave rad (w/m2) [+ to atm]
+    REAL,    DIMENSION( ims:ime,          jms:jme ), INTENT(OUT  ) ::  APARXY    ! photosyn active energy by canopy (w/m2)
+    REAL,    DIMENSION( ims:ime,          jms:jme ), INTENT(OUT  ) ::  PSNXY     ! total photosynthesis (umol co2/m2/s) [+]
+    REAL,    DIMENSION( ims:ime,          jms:jme ), INTENT(OUT  ) ::  SAVXY     ! solar rad absorbed by veg. (w/m2)
+    REAL,    DIMENSION( ims:ime,          jms:jme ), INTENT(OUT  ) ::  SAGXY     ! solar rad absorbed by ground (w/m2)
+    REAL,    DIMENSION( ims:ime,          jms:jme ), INTENT(OUT  ) ::  RSSUNXY   ! sunlit leaf stomatal resistance (s/m)
+    REAL,    DIMENSION( ims:ime,          jms:jme ), INTENT(OUT  ) ::  RSSHAXY   ! shaded leaf stomatal resistance (s/m)
+    REAL,    DIMENSION( ims:ime,1:2,      jms:jme ), INTENT(OUT  ) ::  ALBSNDXY  ! snow albedo (direct)
+    REAL,    DIMENSION( ims:ime,1:2,      jms:jme ), INTENT(OUT  ) ::  ALBSNIXY  ! snow albedo (diffuse)
+    REAL,    DIMENSION( ims:ime,          jms:jme ), INTENT(OUT  ) ::  BGAPXY    ! between gap fraction
+    REAL,    DIMENSION( ims:ime,          jms:jme ), INTENT(OUT  ) ::  WGAPXY    ! within gap fraction
+    REAL,    DIMENSION( ims:ime,          jms:jme ), INTENT(OUT  ) ::  TGVXY     ! under canopy ground temperature[K]
+    REAL,    DIMENSION( ims:ime,          jms:jme ), INTENT(OUT  ) ::  TGBXY     ! bare ground temperature [K]
+    REAL,    DIMENSION( ims:ime,          jms:jme ), INTENT(OUT  ) ::  CHVXY     ! sensible heat exchange coefficient vegetated
+    REAL,    DIMENSION( ims:ime,          jms:jme ), INTENT(OUT  ) ::  CHBXY     ! sensible heat exchange coefficient bare-ground
+    REAL,    DIMENSION( ims:ime,          jms:jme ), INTENT(OUT  ) ::  SHGXY     ! veg ground sen. heat [w/m2]   [+ to atm]
+    REAL,    DIMENSION( ims:ime,          jms:jme ), INTENT(OUT  ) ::  SHCXY     ! canopy sen. heat [w/m2]   [+ to atm]
+    REAL,    DIMENSION( ims:ime,          jms:jme ), INTENT(OUT  ) ::  SHBXY     ! bare sensible heat [w/m2]     [+ to atm]
+    REAL,    DIMENSION( ims:ime,          jms:jme ), INTENT(OUT  ) ::  EVGXY     ! veg ground evap. heat [w/m2]  [+ to atm]
+    REAL,    DIMENSION( ims:ime,          jms:jme ), INTENT(OUT  ) ::  EVBXY     ! bare soil evaporation [w/m2]  [+ to atm]
+    REAL,    DIMENSION( ims:ime,          jms:jme ), INTENT(OUT  ) ::  GHVXY     ! veg ground heat flux [w/m2]  [+ to soil]
+    REAL,    DIMENSION( ims:ime,          jms:jme ), INTENT(OUT  ) ::  GHBXY     ! bare ground heat flux [w/m2] [+ to soil]
+    REAL,    DIMENSION( ims:ime,          jms:jme ), INTENT(OUT  ) ::  IRGXY     ! veg ground net LW rad. [w/m2] [+ to atm]
+    REAL,    DIMENSION( ims:ime,          jms:jme ), INTENT(OUT  ) ::  IRCXY     ! canopy net LW rad. [w/m2] [+ to atm]
+    REAL,    DIMENSION( ims:ime,          jms:jme ), INTENT(OUT  ) ::  IRBXY     ! bare net longwave rad. [w/m2] [+ to atm]
+    REAL,    DIMENSION( ims:ime,          jms:jme ), INTENT(OUT  ) ::  TRXY      ! transpiration [w/m2]  [+ to atm]
+    REAL,    DIMENSION( ims:ime,          jms:jme ), INTENT(OUT  ) ::  EVCXY     ! canopy evaporation heat [w/m2]  [+ to atm]
+    REAL,    DIMENSION( ims:ime,          jms:jme ), INTENT(OUT  ) ::  CHLEAFXY  ! leaf exchange coefficient
+    REAL,    DIMENSION( ims:ime,          jms:jme ), INTENT(OUT  ) ::  CHUCXY    ! under canopy exchange coefficient
+    REAL,    DIMENSION( ims:ime,          jms:jme ), INTENT(OUT  ) ::  CHV2XY    ! veg 2m exchange coefficient
+    REAL,    DIMENSION( ims:ime,          jms:jme ), INTENT(OUT  ) ::  CHB2XY    ! bare 2m exchange coefficient
+    REAL,    DIMENSION( ims:ime,          jms:jme ), OPTIONAL, INTENT(INOUT) ::  ACCPRCP     ! accumulated precip [mm]
+    REAL,    DIMENSION( ims:ime,          jms:jme ), OPTIONAL, INTENT(INOUT) ::  ACCECAN     ! accumulated canopy evap [mm]
+    REAL,    DIMENSION( ims:ime,          jms:jme ), OPTIONAL, INTENT(INOUT) ::  ACCETRAN    ! accumulated transpiration [mm]
+    REAL,    DIMENSION( ims:ime,          jms:jme ), OPTIONAL, INTENT(INOUT) ::  ACCEDIR     ! accumulated direct soil evap [mm]
+    REAL,    DIMENSION( ims:ime,          jms:jme ), OPTIONAL, INTENT(INOUT) ::  SOILSAT_TOP ! soil saturation in the top layer [fraction]
+    REAL,    DIMENSION( ims:ime,          jms:jme ), OPTIONAL, INTENT(INOUT) ::  SOILSAT     ! soil saturation column integrated [fraction]
+    REAL,    DIMENSION( ims:ime,          jms:jme ), OPTIONAL, INTENT(INOUT) ::  SOILICE     ! fraction of soil moisture that is ice [fraction]
+    REAL,    DIMENSION( ims:ime,          jms:jme ), OPTIONAL, INTENT(INOUT) ::  SNOWT_AVG   ! average snowpack temperature (by layer mass) [K]
+
+#define NOAHMP_GPU_BODY 1
+#include "module_sf_noahmpdrv_coldecl.inc"
+
+#define NOAHMP_GPU_BODY 1
+#include "module_sf_noahmpdrv_column.inc"
+#undef NOAHMP_GPU_BODY
+
+  END SUBROUTINE NOAHMP_COLUMN_GPU
+
 SUBROUTINE TRANSFER_MP_PARAMETERS(VEGTYPE,SOILTYPE,SLOPETYPE,SOILCOLOR,CROPTYPE,parameters,iopt_imperv)
+!$omp declare target
 
   USE NOAHMP_TABLES
   USE MODULE_SF_NOAHMPLSM
@@ -2221,6 +1684,41 @@ SUBROUTINE PEDOTRANSFER_SR2006(nsoil,sand,clay,orgm,parameters)
        endif
 
     ENDIF
+#ifdef _OPENMP_GPU
+!$omp target update to(ISURBAN_TABLE, ISWATER_TABLE, ISBARREN_TABLE, ISICE_TABLE, ISCROP_TABLE, &
+!$omp& EBLFOREST_TABLE, NATURAL_TABLE, LOW_DENSITY_RESIDENTIAL_TABLE, HIGH_DENSITY_RESIDENTIAL_TABLE, &
+!$omp& HIGH_INTENSITY_INDUSTRIAL_TABLE, CH2OP_TABLE, DLEAF_TABLE, Z0MVT_TABLE, HVT_TABLE, HVB_TABLE, &
+!$omp& DEN_TABLE, RC_TABLE, MFSNO_TABLE, SAIM_TABLE, LAIM_TABLE, SLA_TABLE, DILEFC_TABLE, DILEFW_TABLE, &
+!$omp& FRAGR_TABLE, LTOVRC_TABLE, C3PSN_TABLE, KC25_TABLE, AKC_TABLE, KO25_TABLE, AKO_TABLE, &
+!$omp& VCMX25_TABLE, AVCMX_TABLE, BP_TABLE, MP_TABLE, QE25_TABLE, AQE_TABLE, RMF25_TABLE, RMS25_TABLE, &
+!$omp& RMR25_TABLE, ARM_TABLE, FOLNMX_TABLE, TMIN_TABLE, XL_TABLE, RHOL_TABLE, RHOS_TABLE, TAUL_TABLE, &
+!$omp& TAUS_TABLE, MRP_TABLE, CWPVT_TABLE, WRRAT_TABLE, WDPOOL_TABLE, TDLEF_TABLE, NROOT_TABLE, &
+!$omp& RGL_TABLE, RS_TABLE, HS_TABLE, TOPT_TABLE, RSMAX_TABLE, SLCATS, BEXP_TABLE, SMCDRY_TABLE, &
+!$omp& F1_TABLE, SMCMAX_TABLE, SMCREF_TABLE, PSISAT_TABLE, DKSAT_TABLE, DWSAT_TABLE, SMCWLT_TABLE, &
+!$omp& QUARTZ_TABLE, AXAJ_TABLE, BXAJ_TABLE, XXAJ_TABLE, SLOPE_TABLE, CSOIL_TABLE, REFDK_TABLE, &
+!$omp& REFKDT_TABLE, FRZK_TABLE, ZBOT_TABLE, CZIL_TABLE, ALBSAT_TABLE, ALBDRY_TABLE, ALBICE_TABLE, &
+!$omp& ALBLAK_TABLE, OMEGAS_TABLE, BETADS_TABLE, BETAIS_TABLE, EG_TABLE, CO2_TABLE, O2_TABLE, &
+!$omp& TIMEAN_TABLE, FSATMX_TABLE, Z0SNO_TABLE, SSI_TABLE, SNOW_RET_FAC_TABLE, SWEMX_TABLE, TAU0_TABLE, &
+!$omp& GRAIN_GROWTH_TABLE, EXTRA_GROWTH_TABLE, DIRT_SOOT_TABLE, BATS_COSZ_TABLE, BATS_VIS_NEW_TABLE, &
+!$omp& BATS_NIR_NEW_TABLE, BATS_VIS_AGE_TABLE, BATS_NIR_AGE_TABLE, BATS_VIS_DIR_TABLE, &
+!$omp& BATS_NIR_DIR_TABLE, RSURF_SNOW_TABLE, RSURF_EXP_TABLE, IMPERV_URBAN_TABLE, SCAMAX_TABLE, &
+!$omp& SWE_LIMIT_TABLE, DEFAULT_CROP_TABLE, PLTDAY_TABLE, HSDAY_TABLE, PLANTPOP_TABLE, IRRI_TABLE, &
+!$omp& GDDTBASE_TABLE, GDDTCUT_TABLE, GDDS1_TABLE, GDDS2_TABLE, GDDS3_TABLE, GDDS4_TABLE, GDDS5_TABLE, &
+!$omp& C3C4_TABLE, AREF_TABLE, PSNRF_TABLE, I2PAR_TABLE, TASSIM0_TABLE, TASSIM1_TABLE, TASSIM2_TABLE, &
+!$omp& K_TABLE, EPSI_TABLE, Q10MR_TABLE, FOLN_MX_TABLE, LEFREEZ_TABLE, DILE_FC_TABLE, DILE_FW_TABLE, &
+!$omp& FRA_GR_TABLE, LF_OVRC_TABLE, ST_OVRC_TABLE, RT_OVRC_TABLE, LFMR25_TABLE, STMR25_TABLE, &
+!$omp& RTMR25_TABLE, GRAINMR25_TABLE, LFPT_TABLE, STPT_TABLE, RTPT_TABLE, GRAINPT_TABLE, BIO2LAI_TABLE, &
+!$omp& sr2006_theta_1500t_a, sr2006_theta_1500t_b, sr2006_theta_1500t_c, sr2006_theta_1500t_d, &
+!$omp& sr2006_theta_1500t_e, sr2006_theta_1500t_f, sr2006_theta_1500t_g, sr2006_theta_1500_a, &
+!$omp& sr2006_theta_1500_b, sr2006_theta_33t_a, sr2006_theta_33t_b, sr2006_theta_33t_c, &
+!$omp& sr2006_theta_33t_d, sr2006_theta_33t_e, sr2006_theta_33t_f, sr2006_theta_33t_g, &
+!$omp& sr2006_theta_33_a, sr2006_theta_33_b, sr2006_theta_33_c, sr2006_theta_s33t_a, &
+!$omp& sr2006_theta_s33t_b, sr2006_theta_s33t_c, sr2006_theta_s33t_d, sr2006_theta_s33t_e, &
+!$omp& sr2006_theta_s33t_f, sr2006_theta_s33t_g, sr2006_theta_s33_a, sr2006_theta_s33_b, &
+!$omp& sr2006_psi_et_a, sr2006_psi_et_b, sr2006_psi_et_c, sr2006_psi_et_d, sr2006_psi_et_e, &
+!$omp& sr2006_psi_et_f, sr2006_psi_et_g, sr2006_psi_e_a, sr2006_psi_e_b, sr2006_psi_e_c, &
+!$omp& sr2006_smcmax_a, sr2006_smcmax_b)
+#endif
   END SUBROUTINE NOAHMP_INIT
 
 !------------------------------------------------------------------------------------------
