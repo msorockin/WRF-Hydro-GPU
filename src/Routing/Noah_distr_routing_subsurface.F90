@@ -6,6 +6,7 @@ subroutine subsurfaceRouting ( subrt_data, subrt_static, subrt_input, subrt_outp
     use module_subsurface_input
     use module_subsurface_output
 #endif
+    use routing_gpu_persistent, only: rg_cwatavail, rg_satlyrchk
     implicit none
     type (subsurface_struct), intent(inout) :: subrt_data
     type (subsurface_static_interface), intent(inout) :: subrt_static
@@ -26,20 +27,23 @@ subroutine subsurfaceRouting ( subrt_data, subrt_static, subrt_input, subrt_outp
     !REAL, INTENT(IN)                          :: dist(ixrt,jxrt,9)
     !  -----local array ----------
     !REAL, DIMENSION(IXRT,JXRT)   :: ZWATTABLRT
-    REAL, DIMENSION(subrt_static%ixrt,subrt_static%jxrt)   :: CWATAVAIL
-    INTEGER, DIMENSION(subrt_static%ixrt,subrt_static%jxrt) :: SATLYRCHK
+    if (.not. allocated(rg_cwatavail)) then
+        allocate(rg_cwatavail(subrt_static%ixrt,subrt_static%jxrt))
+        allocate(rg_satlyrchk(subrt_static%ixrt,subrt_static%jxrt))
+    endif
 
-    CWATAVAIL = 0.
     CALL FINDZWAT(subrt_static%ixrt,subrt_static%jxrt,subrt_static%NSOIL, &
         subrt_data%grid_transform%smcrt, &
         subrt_data%grid_transform%smcmaxrt, &
         subrt_data%grid_transform%smcrefrt, &
-        subrt_data%grid_transform%smcwltrt, subrt_data%properties%zsoil,SATLYRCHK,subrt_data%properties%zwattablrt, &
-        CWATAVAIL,subrt_data%properties%sldpth)
+        subrt_data%grid_transform%smcwltrt, subrt_data%properties%zsoil,rg_satlyrchk,subrt_data%properties%zwattablrt, &
+        rg_cwatavail,subrt_data%properties%sldpth)
+#ifndef _OPENMP_GPU
 #ifdef MPP_LAND
     call MPP_LAND_COM_REAL(subrt_data%properties%zwattablrt,subrt_static%ixrt,subrt_static%jxrt,99)
-    call MPP_LAND_COM_REAL(CWATAVAIL,subrt_static%ixrt,subrt_static%jxrt,99)
-    call MPP_LAND_COM_INTEGER(SATLYRCHK,subrt_static%ixrt,subrt_static%jxrt,99)
+    call MPP_LAND_COM_REAL(rg_cwatavail,subrt_static%ixrt,subrt_static%jxrt,99)
+    call MPP_LAND_COM_INTEGER(rg_satlyrchk,subrt_static%ixrt,subrt_static%jxrt,99)
+#endif
 #endif
 
 
@@ -55,7 +59,7 @@ subroutine subsurfaceRouting ( subrt_data, subrt_static, subrt_input, subrt_outp
     ! This subroutine returns: ZWATTABLRT, CWATAVAIL and SATLYRCHK
 
 
-    CALL SUBSFC_RTNG( subrt_data, subrt_static, subrt_input, subrt_output, CWATAVAIL, SATLYRCHK)
+    CALL SUBSFC_RTNG( subrt_data, subrt_static, subrt_input, subrt_output, rg_cwatavail, rg_satlyrchk)
 
 #ifdef HYDRO_D
     print *, "SUBROUTE routing called and returned..."
@@ -959,6 +963,10 @@ end subroutine ROUTE_SUBSURFACE2
 !-----------------------------------------------------------------------
 subroutine findzwat_gpu(IXRT,JXRT,NSOIL,SMCRT,SMCMAXRT,SMCREFRT, &
         SMCWLTRT,ZSOIL,SATLYRCHK,ZWATTABLRT,CWATAVAIL,SLDPTH)
+#ifdef MPP_LAND
+    use module_mpp_land, only: MPP_LAND_COM_REAL, MPP_LAND_COM_INTEGER, numprocs
+#endif
+    use routing_gpu_persistent, only: rg_findzwat_mapped
     implicit none
     integer, intent(in) :: IXRT,JXRT,NSOIL
     real, dimension(IXRT,JXRT,NSOIL), intent(in) :: SMCRT,SMCMAXRT,SMCREFRT,SMCWLTRT
@@ -966,8 +974,11 @@ subroutine findzwat_gpu(IXRT,JXRT,NSOIL,SMCRT,SMCMAXRT,SMCREFRT, &
     integer, dimension(IXRT,JXRT), intent(out) :: SATLYRCHK
     real, dimension(IXRT,JXRT), intent(out) :: ZWATTABLRT,CWATAVAIL
     integer :: i,j,kk
-    !$omp target data map(to: SMCRT,SMCMAXRT,SMCREFRT,SMCWLTRT,ZSOIL,SLDPTH) &
-    !$omp& map(from: SATLYRCHK,ZWATTABLRT,CWATAVAIL)
+    if (.not. rg_findzwat_mapped) then
+       !$omp target enter data map(to: ZSOIL, SLDPTH) &
+       !$omp& map(alloc: SATLYRCHK, ZWATTABLRT, CWATAVAIL)
+       rg_findzwat_mapped = .true.
+    endif
     !$omp target teams distribute parallel do collapse(2) private(kk)
     do j=1,JXRT
        do i=1,IXRT
@@ -995,7 +1006,16 @@ subroutine findzwat_gpu(IXRT,JXRT,NSOIL,SMCRT,SMCMAXRT,SMCREFRT, &
           endif
        enddo
     enddo
-    !$omp end target data
+    !$omp target update from(ZWATTABLRT)
+#ifdef MPP_LAND
+    if (numprocs .gt. 1) then
+       !$omp target update from(CWATAVAIL,SATLYRCHK)
+       call MPP_LAND_COM_REAL(ZWATTABLRT,IXRT,JXRT,99)
+       call MPP_LAND_COM_REAL(CWATAVAIL,IXRT,JXRT,99)
+       call MPP_LAND_COM_INTEGER(SATLYRCHK,IXRT,JXRT,99)
+       !$omp target update to(ZWATTABLRT,CWATAVAIL,SATLYRCHK)
+    endif
+#endif
 end subroutine findzwat_gpu
 
 subroutine subsfc_rtng_gpu(subrt_data, subrt_static, subrt_input, subrt_output, &
@@ -1034,13 +1054,19 @@ subroutine subsfc_rtng_gpu(subrt_data, subrt_static, subrt_input, subrt_output, 
          SATLYRCHK, subrt_input%infiltration_excess, SUBDT)
 
     if (numprocs .gt. 1) then
+       !$omp target update from(subrt_data%state%qsubrt,subrt_data%state%qsubbdryrt)
        call MPP_LAND_COM_REAL(subrt_data%state%qsubrt,subrt_static%ixrt,subrt_static%jxrt,99)
        call MPP_LAND_COM_REAL(subrt_data%state%qsubbdryrt,subrt_static%ixrt,subrt_static%jxrt,99)
+       !$omp target update to(subrt_data%state%qsubrt,subrt_data%state%qsubbdryrt)
        do i=1,subrt_static%nsoil
+          !$omp target update from(subrt_data%grid_transform%smcrt(:,:,i))
           call MPP_LAND_COM_REAL(subrt_data%grid_transform%smcrt(:,:,i), &
                subrt_static%ixrt,subrt_static%jxrt,99)
+          !$omp target update to(subrt_data%grid_transform%smcrt(:,:,i))
        enddo
     endif
+    ! Channel routing and restart/output read QSUBRT on the host.
+    !$omp target update from(subrt_data%state%qsubrt,subrt_data%state%qsubbdryrt)
 
     subrt_data%state%qsubbdrytrt = qsubdrytrt
 end subroutine subsfc_rtng_gpu
@@ -1048,8 +1074,10 @@ end subroutine subsfc_rtng_gpu
 subroutine route_subsurface1_gpu(dist, z, latksat, nexp, soldep, XX, YY, &
                                  so8rt, cwatavail, subdt, qsubdry, qsubdryt, qsub)
 #ifdef MPP_LAND
-    use module_mpp_land, only: MPP_LAND_COM_REAL8, MPP_LAND_COM_REAL, numprocs
+    use module_mpp_land, only: MPP_LAND_COM_REAL8, MPP_LAND_COM_REAL, numprocs, &
+         left_id, right_id, down_id, up_id
 #endif
+    use routing_gpu_persistent, only: rg_sub_mapped, rg_qsub_tmp, rg_qsubdry_tmp, rg_qsubdryt_dev
     implicit none
     integer, intent(in) :: XX,YY
     real, dimension(XX,YY,9), intent(in) :: dist
@@ -1060,22 +1088,21 @@ subroutine route_subsurface1_gpu(dist, z, latksat, nexp, soldep, XX, YY, &
     real, intent(inout) :: qsubdryt
     integer :: i,j,ixx0,jyy0,index,neighindx,ni,nj
     real :: beta,hh,gamma,ksat,qqsub,watertoroute,selfwattbl,neighwattbl,neigherrslp,neighdist,dzdx
-    real(8), allocatable :: qsub_tmp(:,:), qsubdry_tmp(:,:)
-    real :: qsubdryt_dev(1)
-
-    allocate(qsub_tmp(XX,YY), qsubdry_tmp(XX,YY))
-    qsub_tmp = 0.d0
-    qsubdry_tmp = 0.d0
-    qsubdryt_dev(1) = qsubdryt
-
-    !$omp target data map(to: dist,z,latksat,nexp,soldep,so8rt,cwatavaIL) &
-    !$omp& map(tofrom: qsubdry,qsub,qsubdryt_dev) map(alloc: qsub_tmp,qsubdry_tmp)
+    if (.not. rg_sub_mapped) then
+       allocate(rg_qsub_tmp(XX,YY), rg_qsubdry_tmp(XX,YY))
+       allocate(rg_qsubdryt_dev(1))
+       !$omp target enter data map(to: dist, soldep, so8rt, qsubdry, qsub) &
+       !$omp& map(alloc: rg_qsub_tmp, rg_qsubdry_tmp, rg_qsubdryt_dev)
+       rg_sub_mapped = .true.
+    endif
+    rg_qsubdryt_dev(1) = qsubdryt
+    !$omp target update to(rg_qsubdryt_dev)
 
     !$omp target teams distribute parallel do collapse(2)
     do j=1,YY
        do i=1,XX
-          qsub_tmp(i,j)=0.d0
-          qsubdry_tmp(i,j)=0.d0
+          rg_qsub_tmp(i,j)=0.d0
+          rg_qsubdry_tmp(i,j)=0.d0
           qsub(i,j)=0.
        enddo
     enddo
@@ -1123,14 +1150,21 @@ subroutine route_subsurface1_gpu(dist, z, latksat, nexp, soldep, XX, YY, &
                   qqsub = -1.*cwatavail(i,j)*dist(i,j,9)/subdt
              qsub(i,j) = qsub(i,j) + qqsub
              !$omp atomic update
-             qsub_tmp(ixx0,jyy0) = qsub_tmp(ixx0,jyy0) - qqsub
+             rg_qsub_tmp(ixx0,jyy0) = rg_qsub_tmp(ixx0,jyy0) - qqsub
+#ifdef MPP_LAND
+             if ( ((ixx0.eq.XX).and.(right_id.lt.0)) .or. &
+                  ((ixx0.eq.1).and.(left_id.lt.0)) .or. &
+                  ((jyy0.eq.1).and.(down_id.lt.0)) .or. &
+                  ((jyy0.eq.YY).and.(up_id.lt.0)) ) then
+#else
              if ((ixx0.eq.XX).or.(ixx0.eq.1).or.(jyy0.eq.1).or.(jyy0.eq.YY)) then
+#endif
                 !$omp atomic update
-                qsub_tmp(ixx0,jyy0) = qsub_tmp(ixx0,jyy0) + qqsub
+                rg_qsub_tmp(ixx0,jyy0) = rg_qsub_tmp(ixx0,jyy0) + qqsub
                 !$omp atomic update
-                qsubdry_tmp(ixx0,jyy0) = qsubdry_tmp(ixx0,jyy0) + qqsub
+                rg_qsubdry_tmp(ixx0,jyy0) = rg_qsubdry_tmp(ixx0,jyy0) + qqsub
                 !$omp atomic update
-                qsubdryt_dev(1) = qsubdryt_dev(1) + qqsub
+                rg_qsubdryt_dev(1) = rg_qsubdryt_dev(1) + qqsub
              endif
           endif
        enddo
@@ -1138,18 +1172,18 @@ subroutine route_subsurface1_gpu(dist, z, latksat, nexp, soldep, XX, YY, &
 
 #ifdef MPP_LAND
     if (numprocs .gt. 1) then
-       !$omp target update from(qsub_tmp,qsubdry_tmp)
-       call MPP_LAND_COM_REAL8(qsub_tmp,XX,YY,1)
-       call MPP_LAND_COM_REAL8(qsubdry_tmp,XX,YY,1)
-       !$omp target update to(qsub_tmp,qsubdry_tmp)
+       !$omp target update from(rg_qsub_tmp,rg_qsubdry_tmp)
+       call MPP_LAND_COM_REAL8(rg_qsub_tmp,XX,YY,1)
+       call MPP_LAND_COM_REAL8(rg_qsubdry_tmp,XX,YY,1)
+       !$omp target update to(rg_qsub_tmp,rg_qsubdry_tmp)
     endif
 #endif
 
     !$omp target teams distribute parallel do collapse(2)
     do j=1,YY
        do i=1,XX
-          qsub(i,j) = qsub(i,j) + real(qsub_tmp(i,j),4)
-          qsubdry(i,j) = qsubdry(i,j) + real(qsubdry_tmp(i,j),4)
+          qsub(i,j) = qsub(i,j) + real(rg_qsub_tmp(i,j),4)
+          qsubdry(i,j) = qsubdry(i,j) + real(rg_qsubdry_tmp(i,j),4)
        enddo
     enddo
 
@@ -1161,9 +1195,8 @@ subroutine route_subsurface1_gpu(dist, z, latksat, nexp, soldep, XX, YY, &
        !$omp target update to(qsub,qsubdry)
     endif
 #endif
-    !$omp end target data
-    qsubdryt = qsubdryt_dev(1)
-    deallocate(qsub_tmp,qsubdry_tmp)
+    !$omp target update from(rg_qsubdryt_dev)
+    qsubdryt = rg_qsubdryt_dev(1)
 end subroutine route_subsurface1_gpu
 
 subroutine update_soil_gpu(ix,jx,nsoil,dist,sldpth,qsub,smcrt,smcmaxrt,smcrefrt, &
@@ -1180,8 +1213,6 @@ subroutine update_soil_gpu(ix,jx,nsoil,dist,sldpth,qsub,smcrt,smcmaxrt,smcrefrt,
     integer :: i,j,kk
     real :: subflo,watavail
 
-    !$omp target data map(to: dist,sldpth,qsub,smcmaxrt,smcrefrt,satlyrchk) &
-    !$omp& map(tofrom: smcrt,infxsubrt)
     !$omp target teams distribute parallel do collapse(2) private(subflo,watavail,kk)
     do j=1,jx
        do i=1,ix
@@ -1218,9 +1249,6 @@ subroutine update_soil_gpu(ix,jx,nsoil,dist,sldpth,qsub,smcrt,smcmaxrt,smcrefrt,
           endif
        enddo
     enddo
-    ! infiltration_excess is also owned by the persistent overland mapping.
-    !$omp target update from(infxsubrt)
-    !$omp end target data
 end subroutine update_soil_gpu
 #endif
 

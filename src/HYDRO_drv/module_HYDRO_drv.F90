@@ -1011,15 +1011,19 @@ contains
 #ifdef _OPENMP_GPU
     subroutine aggregateDomain_gpu(IX,JX,NSOIL,IXRT,JXRT,AGGFACTRT, &
              surface_water_head_routing,distance_to_neighbor,smcrt,smcmaxrt, &
+             smcwlt,zwattablrt,lksatrt,nexprt,soiltyprt, &
              sh2owgt,infxswgt,surface_water_head_lsm,sh2ox,smc,sice)
 #ifdef MPP_LAND
-        use module_mpp_land, only: MPP_LAND_COM_REAL
+        use module_mpp_land, only: MPP_LAND_COM_REAL, numprocs
 #endif
+        use routing_gpu_persistent, only: rg_agg_mapped
         implicit none
         integer, intent(in) :: IX,JX,NSOIL,IXRT,JXRT,AGGFACTRT
         real, dimension(IXRT,JXRT), intent(in) :: surface_water_head_routing
         real, dimension(IXRT,JXRT,9), intent(in) :: distance_to_neighbor
-        real, dimension(IXRT,JXRT,NSOIL), intent(in) :: smcrt,smcmaxrt
+        real, dimension(IXRT,JXRT,NSOIL), intent(inout) :: smcrt,smcmaxrt,smcwlt
+        real, dimension(IXRT,JXRT), intent(inout) :: zwattablrt,lksatrt,nexprt
+        integer, dimension(IXRT,JXRT), intent(inout) :: soiltyprt
         real, dimension(IXRT,JXRT,NSOIL), intent(inout) :: sh2owgt
         real, dimension(IXRT,JXRT), intent(inout) :: infxswgt
         real, dimension(IX,JX), intent(out) :: surface_water_head_lsm
@@ -1030,9 +1034,12 @@ contains
         real :: sfcsum,lsmvol
         real, dimension(NSOIL) :: sh2oag
 
-        !$omp target data map(to: surface_water_head_routing,distance_to_neighbor, &
-        !$omp& smcrt,smcmaxrt,sice) map(tofrom: sh2owgt,infxswgt,sh2ox,smc) &
-        !$omp& map(from: surface_water_head_lsm)
+        if (.not. rg_agg_mapped) then
+           !$omp target enter data map(to: surface_water_head_routing, distance_to_neighbor, &
+           !$omp& sh2owgt, infxswgt) &
+           !$omp& map(alloc: sh2ox, smc, surface_water_head_lsm)
+           rg_agg_mapped = .true.
+        endif
         !$omp target teams distribute parallel do collapse(2) &
         !$omp& private(aggfacyrt,aggfacxrt,ixxrt,jyyrt,krt,sfcsum,lsmvol,sh2oag)
         do j=1,JX
@@ -1097,13 +1104,22 @@ contains
               enddo
            enddo
         enddo
-        !$omp end target data
 #ifdef MPP_LAND
-        call MPP_LAND_COM_REAL(INFXSWGT,IXRT,JXRT,99)
-        do i=1,NSOIL
-           call MPP_LAND_COM_REAL(SH2OWGT(:,:,i),IXRT,JXRT,99)
-        enddo
+        if (numprocs .gt. 1) then
+           !$omp target update from(INFXSWGT, SH2OWGT)
+           call MPP_LAND_COM_REAL(INFXSWGT,IXRT,JXRT,99)
+           do i=1,NSOIL
+              call MPP_LAND_COM_REAL(SH2OWGT(:,:,i),IXRT,JXRT,99)
+           enddo
+           !$omp target update to(INFXSWGT, SH2OWGT)
+        endif
 #endif
+        ! Only the coarse LSM outputs, the SMCRT field used by the output
+        ! writer, and INFXSWGT (read by the groundwater bucket) go back to
+        ! the host.  The remaining fine-grid state stays device-resident.
+        !$omp target update from(surface_water_head_lsm, sh2ox, smc)
+        !$omp target update from(smcrt)
+        !$omp target update from(infxswgt)
     end subroutine aggregateDomain_gpu
 #endif
 
@@ -1125,6 +1141,11 @@ contains
              rt_domain(did)%overland%properties%distance_to_neighbor, &
              rt_domain(did)%subsurface%grid_transform%smcrt, &
              rt_domain(did)%subsurface%grid_transform%smcmaxrt, &
+             rt_domain(did)%subsurface%grid_transform%smcwltrt, &
+             rt_domain(did)%subsurface%properties%zwattablrt, &
+             rt_domain(did)%subsurface%properties%lksatrt, &
+             rt_domain(did)%subsurface%properties%nexprt, &
+             RT_DOMAIN(did)%soiltypRT, &
              RT_DOMAIN(did)%SH2OWGT, RT_DOMAIN(did)%INFXSWGT, &
              rt_domain(did)%overland%control%surface_water_head_lsm, &
              RT_DOMAIN(did)%SH2OX, RT_DOMAIN(did)%SMC, RT_DOMAIN(did)%SICE)

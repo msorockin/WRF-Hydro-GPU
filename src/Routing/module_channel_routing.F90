@@ -690,6 +690,8 @@ END SUBROUTINE SUBMUSKINGCUNGE
         real, allocatable :: qstrmvolrt_l(:), qinflowbase_l(:), lakeinflort_l(:)
         integer, allocatable :: ch_netrt_l(:), lake_mskrt_l(:)
         integer(kind=int64), allocatable :: ch_netlnk_l(:)
+        real, allocatable :: qlakei8_l(:), qlakeo_l(:)
+        real(8), allocatable :: qllake8_l(:)
 #endif
 
         gpu_ok = (NLAKES == 0) .and. (gwBaseSwCRT /= 3)
@@ -941,6 +943,10 @@ END SUBROUTINE SUBMUSKINGCUNGE
       if (gpu_ok) then
          allocate(qstrmvolrt_l(NLINKS), qinflowbase_l(NLINKS), lakeinflort_l(NLINKS))
          allocate(ch_netlnk_l(NLINKS), ch_netrt_l(NLINKS), lake_mskrt_l(NLINKS))
+         allocate(qlakei8_l(1), qlakeo_l(1), qllake8_l(1))
+         qlakei8_l = 0.d0
+         qlakeo_l = 0.
+         qllake8_l = 0.d0
 #ifdef MPP_LAND
          do iyw = 1,yw_MPP_NLINKS
             i = nlinks_index(iyw)
@@ -959,7 +965,7 @@ END SUBROUTINE SUBMUSKINGCUNGE
 !$omp& node_area, nlinks_index, ch_netlnk_l, ch_netrt_l, lake_mskrt_l, &
 !$omp& qstrmvolrt_l, qinflowbase_l, lakeinflort_l, lakenode) &
 !$omp& map(tofrom: qlink, qlateral, hlink, cvol, hlinktmp, cvoltmp, cd, qsum, qsum8, &
-!$omp& qlakei8, qlakeo, qllaKE8) if(gpu_ok)
+!$omp& qlakei8_l, qlakeo_l, qllake8_l) if(gpu_ok)
 
          crnt_gpu: DO
             DT_STEPS = INT(DT/DTCT)
@@ -971,8 +977,8 @@ END SUBROUTINE SUBMUSKINGCUNGE
             enddo
             !$omp target teams distribute parallel do if(gpu_ok)
             do i = 1,NLAKES
-               QLAKEI8(i) = 0.d0
-               QLLAKE8(i) = 0.d0
+               qlakei8_l(i) = 0.d0
+               qllake8_l(i) = 0.d0
             enddo
 
             !$omp target teams distribute parallel do private(i) if(gpu_ok)
@@ -987,10 +993,10 @@ END SUBROUTINE SUBMUSKINGCUNGE
                      /DT_STEPS*node_area(i)/1000/DTCT)
                elseif(LAKE_MSKRT_L(i) .gt. 0 .and. CH_NETRT_L(i) .le. 0) then
                   !$omp atomic update
-                  QLLAKE8(LAKE_MSKRT_L(i)) = QLLAKE8(LAKE_MSKRT_L(i)) + &
+                  qllake8_l(LAKE_MSKRT_L(i)) = qllake8_l(LAKE_MSKRT_L(i)) + &
                      (LAKEINFLORT_L(i)+QINFLOWBASE_L(i))/DT_STEPS*node_area(i)/1000/DTCT
                elseif(CH_NETRT_L(i) .gt. 0) then
-                  QLateral(CH_NETLNK_L(i)) = QLAKEO(CH_NETRT_L(i))
+                  QLateral(CH_NETLNK_L(i)) = qlakeo_l(CH_NETRT_L(i))
                endif
             enddo
 
@@ -1214,7 +1220,7 @@ END SUBROUTINE SUBMUSKINGCUNGE
                if(TO_NODE(i) .gt. 0) then
                   if(LAKENODE(TO_NODE(i)) .gt. 0) then
                      !$omp atomic update
-                     QLAKEI8(LAKENODE(TO_NODE(i))) = QLAKEI8(LAKENODE(TO_NODE(i))) + QLINK(i,1)
+                     qlakei8_l(LAKENODE(TO_NODE(i))) = qlakei8_l(LAKENODE(TO_NODE(i))) + QLINK(i,1)
                   endif
                endif
             enddo

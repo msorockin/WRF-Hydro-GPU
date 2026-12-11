@@ -2,6 +2,24 @@
 !DJG   SUBROUTINE RT_PARM
 !DJG ------------------------------------------------
 
+!-----------------------------------------------------------------------
+! Persistent device-side state shared by the routing GPU blocks.
+! Static fields and fine-grid state are mapped once and then updated
+! explicitly only where the host actually needs them.
+!-----------------------------------------------------------------------
+module routing_gpu_persistent
+   implicit none
+   logical, save :: rg_disagg_mapped = .false.
+   logical, save :: rg_findzwat_mapped = .false.
+   logical, save :: rg_sub_mapped = .false.
+   logical, save :: rg_agg_mapped = .false.
+   logical, save :: rg_infx_resident = .false.
+   real(8), allocatable, save :: rg_qsub_tmp(:,:), rg_qsubdry_tmp(:,:)
+   real(8), allocatable, save :: rg_qsubdryt_dev(:)
+   real, allocatable, save :: rg_cwatavail(:,:)
+   integer, allocatable, save :: rg_satlyrchk(:,:)
+end module routing_gpu_persistent
+
 SUBROUTINE RT_PARM(IX,JY,IXRT,JXRT,VEGTYP,RETDP,OVRGH,  &
         AGGFACTR)
 #ifdef MPP_LAND
@@ -1332,6 +1350,7 @@ subroutine disaggregateDomain_gpu(IX, JX, NSOIL, IXRT, JXRT, AGGFACTRT, &
 #ifdef MPP_LAND
    use module_mpp_land, only: left_id, down_id, MPP_LAND_COM_REAL, MPP_LAND_COM_INTEGER
 #endif
+   use routing_gpu_persistent, only: rg_disagg_mapped, rg_infx_resident
    implicit none
    integer, intent(in) :: IX,JX,NSOIL,IXRT,JXRT,AGGFACTRT
    integer, intent(in) :: iswater, imperv_adj
@@ -1354,11 +1373,17 @@ subroutine disaggregateDomain_gpu(IX, JX, NSOIL, IXRT, JXRT, AGGFACTRT, &
    integer :: i,j,ii,jj,krt,kf,aggfacyrt,aggfacxrt,ixxrt,jyyrt
    real :: lsmvol,smcexcs,watholdcap,smscalefact
 
-   !$omp target data map(to: SMC, SH2OX, INFXSRT, area_lsm, SMCMAX1, SMCREF1, &
-   !$omp& SMCWLT1, VEGTYP, LKSAT, NEXP, dist, INFXSWGT, LKSATFAC, CH_NETRT, &
-   !$omp& SH2OWGT, SLDPTH, soiltyp, elrt, impervfrac) &
-   !$omp& map(from: SICE, INFXSUBRT, SMCMAXRT, SMCREFRT, SMCWLTRT, SMCRT, &
-   !$omp& LKSATRT, NEXPRT, soiltypRT) map(tofrom: LAKE_MSKRT)
+   if (.not. rg_disagg_mapped) then
+      !$omp target enter data map(to: area_lsm, SMCMAX1, SMCREF1, SMCWLT1, &
+      !$omp& VEGTYP, LKSAT, NEXP, dist, LKSATFAC, CH_NETRT, SLDPTH, soiltyp, &
+      !$omp& elrt, impervfrac) &
+      !$omp& map(to: SH2OWGT, INFXSWGT, LAKE_MSKRT) &
+      !$omp& map(alloc: SMC, SH2OX, INFXSRT, SICE, INFXSUBRT, SMCMAXRT, &
+      !$omp& SMCREFRT, SMCWLTRT, SMCRT, LKSATRT, NEXPRT, soiltypRT)
+      rg_disagg_mapped = .true.
+      rg_infx_resident = .true.
+   endif
+   !$omp target update to(SMC, SH2OX, INFXSRT)
 
    !$omp target teams distribute parallel do collapse(3)
    do krt=1,NSOIL
@@ -1447,21 +1472,19 @@ subroutine disaggregateDomain_gpu(IX, JX, NSOIL, IXRT, JXRT, AGGFACTRT, &
          if (elrt(i,j) .lt. -9998.) INFXSUBRT(i,j) = 0.
       enddo
    enddo
-   ! Fields that are also permanently mapped by the overland cache must be
-   ! copied back explicitly: target data end only owns the mapping on the
-   ! first call.
-   !$omp target update from(INFXSUBRT, LAKE_MSKRT)
-   !$omp end target data
-
 #ifdef MPP_LAND
+   !$omp target update from(INFXSUBRT, LKSATRT, NEXPRT, LAKE_MSKRT)
    call MPP_LAND_COM_REAL(INFXSUBRT,IXRT,JXRT,99)
    call MPP_LAND_COM_REAL(LKSATRT,IXRT,JXRT,99)
    call MPP_LAND_COM_REAL(NEXPRT,IXRT,JXRT,99)
    call MPP_LAND_COM_INTEGER(LAKE_MSKRT,IXRT,JXRT,99)
+   !$omp target update to(INFXSUBRT, LKSATRT, NEXPRT, LAKE_MSKRT)
    do krt = 1, NSOIL
+      !$omp target update from(SMCMAXRT(:,:,krt),SMCRT(:,:,krt),SMCWLTRT(:,:,krt))
       call MPP_LAND_COM_REAL(SMCMAXRT(:,:,krt),IXRT,JXRT,99)
       call MPP_LAND_COM_REAL(SMCRT(:,:,krt),IXRT,JXRT,99)
       call MPP_LAND_COM_REAL(SMCWLTRT(:,:,krt),IXRT,JXRT,99)
+      !$omp target update to(SMCMAXRT(:,:,krt),SMCRT(:,:,krt),SMCWLTRT(:,:,krt))
    enddo
 #endif
 end subroutine disaggregateDomain_gpu

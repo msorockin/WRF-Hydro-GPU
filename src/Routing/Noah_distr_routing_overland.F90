@@ -129,6 +129,7 @@ subroutine overland_routing_gpu(ovrt_data, DT, DTRT_TER, IXRT, JXRT, q_sfcflx_x,
     use overland_data
     use overland_gpu_fields
     use overland_gpu_cache
+    use routing_gpu_persistent, only: rg_infx_resident
 #ifdef MPP_LAND
     use module_mpp_land, only: mpp_land_max_int1, sum_real1, my_id, io_id, numprocs
 #endif
@@ -148,8 +149,11 @@ subroutine overland_routing_gpu(ovrt_data, DT, DTRT_TER, IXRT, JXRT, q_sfcflx_x,
 
     call init_overland_gpu_cache(IXRT,JXRT,ovrt_data,q_sfcflx_x,q_sfcflx_y)
 
-    ! Direct H2D of the hourly-changing inputs, no ogc_* staging copy.
-    !$omp target update to(ov_infx, ov_swchan, ov_swlake, ov_qbdry)
+    ! infiltration_excess is produced on the device by disagg/subsurface.
+    if (.not. rg_infx_resident) then
+        !$omp target update to(ov_infx)
+    endif
+    !$omp target update to(ov_swchan, ov_swlake, ov_qbdry)
 
 #ifdef HYDRO_D
     ! Pre-routing mass balance on the GPU (diagnostics only).
