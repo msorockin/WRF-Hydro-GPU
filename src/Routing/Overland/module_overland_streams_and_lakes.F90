@@ -21,7 +21,9 @@ module overland_stream_and_lake_interface
         real :: accumulated_surface_water_to_lake
         !FIXME maybe move ^^^ to mass balance
 
-        integer, allocatable, dimension(:,:) :: ch_netrt      ! keeps trake of the 0-1 channel network
+        ! pointers (not allocatable) so the OpenMP GPU path can alias them
+        ! directly in target enter/update map clauses without a host copy
+        integer, pointer, dimension(:,:) :: ch_netrt => null() ! keeps trake of the 0-1 channel network
         !Mask of the grid cells to indicate which cells are part of the channel network, 1 for channel, 0 for not
         !If the mask value is negative on gridded channel routing, then no channel routing occurs for that cell
         integer, allocatable, dimension(:,:) :: channel_mask
@@ -30,16 +32,16 @@ module overland_stream_and_lake_interface
         !Mask for the grid cells to indicate which cells are part of lakes, 0 for no lake
         !other values range from 1-N, indicating the index to the lake objects represented by the cells with the
         !same values (i.e, all lask_mask cells with a value of 1 make up the gridded representation of lake object 1)
-        integer, allocatable, dimension(:,:) :: lake_mask
+        integer, pointer, dimension(:,:) :: lake_mask => null()
 
         !real, allocatable, dimension(:,:) :: qstrmvolrt     ! accumulated channel inflow
         !Depth of water on the surface cell that will go into a channel cell from overland routing, depth (mm)
-        real, allocatable, dimension(:,:) :: surface_water_to_channel
+        real, pointer, dimension(:,:) :: surface_water_to_channel => null()
 
 
         !real, allocatable, dimension(:,:) :: lake_inflort   ! NEED VARIABLE INFO
         !Depth of water on the surface cell that will go into a lake cell from overland routing, depth (mm)
-        real, allocatable, dimension(:,:) :: surface_water_to_lake
+        real, pointer, dimension(:,:) :: surface_water_to_lake => null()
     contains
         procedure :: init => overland_stream_and_lake_interface_init
         procedure :: destroy => overland_stream_and_lake_interface_destroy
@@ -62,7 +64,7 @@ subroutine overland_stream_and_lake_interface_init(this,ix,jx)
     this%accumulated_surface_water_to_lake = 0.0
 
     ! allocate the stream network
-    if ( .not. allocated(this%ch_netrt) ) then
+    if ( .not. associated(this%ch_netrt) ) then
         allocate( this%ch_netrt(ix,jx) )
         this%ch_netrt = 0.0
     else
@@ -70,7 +72,7 @@ subroutine overland_stream_and_lake_interface_init(this,ix,jx)
     end if
 
     ! allocate the lake mask
-    if ( .not. allocated(this%lake_mask) ) then
+    if ( .not. associated(this%lake_mask) ) then
         allocate( this%lake_mask(ix,jx) )
         this%lake_mask = -9999
     else
@@ -78,7 +80,7 @@ subroutine overland_stream_and_lake_interface_init(this,ix,jx)
     end if
 
     ! allocate qstrmvolrt
-    if ( .not. allocated(this%surface_water_to_channel) ) then
+    if ( .not. associated(this%surface_water_to_channel) ) then
         allocate( this%surface_water_to_channel(ix,jx) )
         this%surface_water_to_channel = 0.0
     else
@@ -86,7 +88,7 @@ subroutine overland_stream_and_lake_interface_init(this,ix,jx)
     end if
 
     ! allocate lake_inflort
-    if ( .not. allocated(this%surface_water_to_lake) ) then
+    if ( .not. associated(this%surface_water_to_lake) ) then
         allocate( this%surface_water_to_lake(ix,jx) )
         this%surface_water_to_lake = 0.0
     else
@@ -108,28 +110,28 @@ subroutine overland_stream_and_lake_interface_destroy(this)
     logical :: allocation_error = .false.
 
     ! deallocate channel network
-    if ( allocated(this%ch_netrt) ) then
+    if ( associated(this%ch_netrt) ) then
         deallocate( this%ch_netrt )
     else
         allocation_error = .true.
     end if
 
     ! deallocate the lake mask
-    if ( allocated(this%lake_mask) ) then
+    if ( associated(this%lake_mask) ) then
         deallocate( this%lake_mask)
     else
         allocation_error = .true.
     end if
 
     ! deallocate qstrmvolrt
-    if ( allocated(this%surface_water_to_channel) ) then
+    if ( associated(this%surface_water_to_channel) ) then
          deallocate( this%surface_water_to_channel )
     else
         allocation_error = .true.
     end if
 
     ! deallocate qbdryrt
-    if ( allocated(this%surface_water_to_lake) ) then
+    if ( associated(this%surface_water_to_lake) ) then
          deallocate( this%surface_water_to_lake )          ! allocate qbdryrt
     else
         allocation_error = .true.

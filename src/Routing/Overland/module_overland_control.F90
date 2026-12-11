@@ -24,7 +24,9 @@ module overland_control
       ! replaced with surface_water_head_routing
       !real, allocatable, dimension(:,:) :: sfcheadsubrt
       ! surface head on the routing grid during integration, input to surface_water_head_lsm for the next time step
-      real, allocatable, dimension(:,:) :: surface_water_head_routing
+      ! pointer (not allocatable) so the OpenMP GPU path can alias it
+      ! directly in target enter/update map clauses without a host copy
+      real, pointer, dimension(:,:) :: surface_water_head_routing => null()
 
       !PROPOSED Decouple the surface_water_head_lsm and surface_water_head_routing into a cleaner interface (only one surface_water_head in overland)
       !This will have to be done once the land surface interface is better hashed out.
@@ -47,7 +49,7 @@ module overland_control
       !FIXME NOT A FLUX!!!! rename to a better descriptor (FRED and TREY meeting feb 27, 2018)
       !real, allocatable, dimension(:,:) :: qbdryrt
       ! flux of boundary cells at a given time step, + into the domain, - out of the domain (mm)
-      real, allocatable, dimension(:,:) :: boundary_flux
+      real, pointer, dimension(:,:) :: boundary_flux => null()
 
       ! replaced with boundary_flux_total
       !real :: qbdrytrt
@@ -87,7 +89,7 @@ subroutine overland_control_init(this,lsm_ix,lsm_jx,rt_ix,rt_jx)
 
     ! allocate surface head
 
-    if ( .not. allocated(this%surface_water_head_routing) ) then
+    if ( .not. associated(this%surface_water_head_routing) ) then
         allocate( this%surface_water_head_routing(rt_ix,rt_jx) )
         this%surface_water_head_routing = 0.0
     else
@@ -114,7 +116,7 @@ subroutine overland_control_init(this,lsm_ix,lsm_jx,rt_ix,rt_jx)
     end if
 
     ! allocate qbdryrt
-    if ( .not. allocated(this%boundary_flux) ) then
+    if ( .not. associated(this%boundary_flux) ) then
          allocate( this%boundary_flux(rt_ix,rt_jx) )          ! allocate qbdryrt
          this%boundary_flux = 0.0
     else
@@ -144,7 +146,7 @@ subroutine overland_control_destroy(this)
     end if
 
     ! deallocate surface head
-    if ( allocated(this%surface_water_head_routing) ) then
+    if ( associated(this%surface_water_head_routing) ) then
         deallocate( this%surface_water_head_routing )
     else
         allocation_error = .true.
@@ -165,7 +167,7 @@ subroutine overland_control_destroy(this)
     end if
 
     ! deallocate qbdryrt
-    if ( allocated(this%boundary_flux) ) then
+    if ( associated(this%boundary_flux) ) then
          deallocate( this%boundary_flux )          ! deallocate boundary_flux
     else
         allocation_error = .true.

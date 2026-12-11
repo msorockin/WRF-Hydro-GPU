@@ -1622,7 +1622,7 @@ contains
         if(nlst(did)%rstrt_swc.eq.1) then  !Switch for reset of restart accum vars...
             print *, "Resetting RESTART Accumulation Variables to 0...",nlst(did)%rstrt_swc
 ! Under channel-only , these first three variables are not allocated.
-            if(allocated(rt_domain(did)%overland%streams_and_lakes%surface_water_to_lake))    rt_domain(did)%overland%streams_and_lakes%surface_water_to_lake = zeroFlt
+            if(associated(rt_domain(did)%overland%streams_and_lakes%surface_water_to_lake))    rt_domain(did)%overland%streams_and_lakes%surface_water_to_lake = zeroFlt
             if(allocated(rt_domain(did)%QSTRMVOLRT_ACC))  rt_domain(did)%QSTRMVOLRT_ACC   = zeroFlt
 ! These variables are optionally allocated, if their output is requested.
             if(allocated(rt_domain(did)%accSfcLatRunoff)) rt_domain(did)%accSfcLatRunoff = zeroDbl

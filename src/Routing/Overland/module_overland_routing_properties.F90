@@ -34,12 +34,14 @@ module overland_routing_properties
       ! reaplaced with roughness
       !real, allocatable, dimension(:,:) :: ovroughrt
       ! surface roughness parameter for Manning's equation; dissagregated from the land surface model, with adjustment factor applied (none)
-      real, allocatable, dimension(:,:) :: roughness
+      ! pointer (not allocatable) so the OpenMP GPU path can alias it
+      ! directly in target enter/update map clauses without a host copy
+      real, pointer, dimension(:,:) :: roughness => null()
 
       ! replaced with retention_depth
       !real, allocatable, dimension(:,:) :: retdeprt
       ! minimum amount of surface water required before water is routed as overland flow (mm)
-      real, allocatable, dimension(:,:) :: retention_depth
+      real, pointer, dimension(:,:) :: retention_depth => null()
 
       ! replaced with surface_slope
       !real, allocatable, dimension(:,:,:) :: so8rt
@@ -131,7 +133,7 @@ subroutine overland_properties_init(this,ix,jx)
     end if
 
     ! allocate surface roughness
-    if ( .not. allocated(this%roughness) ) then
+    if ( .not. associated(this%roughness) ) then
         allocate( this%roughness(ix,jx) )
         this%roughness = 0.0
     else
@@ -139,7 +141,7 @@ subroutine overland_properties_init(this,ix,jx)
     end if
 
     ! allocate retention depth
-    if ( .not. allocated(this%retention_depth) ) then
+    if ( .not. associated(this%retention_depth) ) then
         allocate( this%retention_depth(ix,jx) )
         this%retention_depth = 0.001   ! units (mm)
     else
@@ -197,14 +199,14 @@ subroutine overland_properties_destory(this)
     end if
 
     ! allocate surface roughness
-    if ( allocated(this%roughness) ) then
+    if ( associated(this%roughness) ) then
         deallocate( this%roughness )
     else
         allocation_error = .true.
     end if
 
     ! allocate retention depth
-    if ( allocated(this%retention_depth ) ) then
+    if ( associated(this%retention_depth ) ) then
         deallocate( this%retention_depth )
     else
         allocation_error = .true.
