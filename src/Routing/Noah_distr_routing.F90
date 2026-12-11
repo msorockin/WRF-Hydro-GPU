@@ -980,6 +980,16 @@ subroutine disaggregateDomain(IX, JX, NSOIL, IXRT, JXRT, AGGFACTRT, &
    real    :: suminfxs1,suminfxsrt2 ! total infiltration excess, start and finish
 #endif
 
+#ifdef _OPENMP_GPU
+   call disaggregateDomain_gpu(IX, JX, NSOIL, IXRT, JXRT, AGGFACTRT, &
+                              SICE, SMC, SH2OX, INFXSRT, area_lsm, SMCMAX1, SMCREF1, &
+                              SMCWLT1, VEGTYP, LKSAT, NEXP, dist, INFXSWGT, &
+                              LKSATFAC, CH_NETRT, SH2OWGT, SMCREFRT, INFXSUBRT, SMCMAXRT, &
+                              SMCWLTRT, SMCRT, LAKE_MSKRT, LKSATRT, NEXPRT,  &
+                              SLDPTH, soiltypRT, soiltyp, elrt, iswater, impervfrac, imperv_adj)
+   return
+#endif
+
    ! Initialize variables
    SICE = SMC - SH2OX
    SMCREFRT = 0.0
@@ -1307,3 +1317,153 @@ subroutine time_seconds(i3)
     i3 = time_array(4)*24*3600+time_array(5) * 3600 + time_array(6) * 60 + &
         time_array(7) + 0.001 * time_array(8)
 end subroutine time_seconds
+
+#ifdef _OPENMP_GPU
+!-----------------------------------------------------------------------
+! GPU disaggregation: one thread per coarse LSM cell, inner loops kept
+! sequential so the per-cell arithmetic matches the CPU path.
+!-----------------------------------------------------------------------
+subroutine disaggregateDomain_gpu(IX, JX, NSOIL, IXRT, JXRT, AGGFACTRT, &
+                              SICE, SMC, SH2OX, INFXSRT, area_lsm, SMCMAX1, SMCREF1, &
+                              SMCWLT1, VEGTYP, LKSAT, NEXP, dist, INFXSWGT, &
+                              LKSATFAC, CH_NETRT, SH2OWGT, SMCREFRT, INFXSUBRT, SMCMAXRT, &
+                              SMCWLTRT, SMCRT, LAKE_MSKRT, LKSATRT, NEXPRT,  &
+                              SLDPTH, soiltypRT, soiltyp, elrt, iswater, impervfrac, imperv_adj)
+#ifdef MPP_LAND
+   use module_mpp_land, only: left_id, down_id, MPP_LAND_COM_REAL, MPP_LAND_COM_INTEGER
+#endif
+   implicit none
+   integer, intent(in) :: IX,JX,NSOIL,IXRT,JXRT,AGGFACTRT
+   integer, intent(in) :: iswater, imperv_adj
+   real, dimension(NSOIL), intent(in) :: SLDPTH
+   real, dimension(IX,JX), intent(in) :: area_lsm,SMCMAX1,SMCREF1,SMCWLT1,LKSAT,NEXP
+   integer, dimension(IX,JX), intent(in) :: VEGTYP,soiltyp
+   real, dimension(IX,JX,NSOIL), intent(in) :: SMC,SH2OX
+   real, dimension(IX,JX), intent(in) :: INFXSRT
+   real, dimension(IXRT,JXRT,9), intent(in) :: dist
+   real, dimension(IXRT,JXRT), intent(in) :: LKSATFAC,elrt,impervfrac
+   integer, dimension(IXRT,JXRT), intent(in) :: CH_NETRT
+   real, dimension(IXRT,JXRT), intent(in) :: INFXSWGT
+   real, dimension(IXRT,JXRT,NSOIL), intent(in) :: SH2OWGT
+   integer, dimension(IXRT,JXRT), intent(inout) :: LAKE_MSKRT
+   integer, dimension(IXRT,JXRT), intent(out) :: soiltypRT
+   real, dimension(IXRT,JXRT,NSOIL), intent(out) :: SMCMAXRT,SMCREFRT,SMCWLTRT,SMCRT
+   real, dimension(IX,JX,NSOIL), intent(out) :: SICE
+   real, dimension(IXRT,JXRT), intent(inout), target :: INFXSUBRT
+   real, dimension(IXRT,JXRT), intent(out) :: LKSATRT,NEXPRT
+   integer :: i,j,ii,jj,krt,kf,aggfacyrt,aggfacxrt,ixxrt,jyyrt
+   real :: lsmvol,smcexcs,watholdcap,smscalefact
+
+   !$omp target data map(to: SMC, SH2OX, INFXSRT, area_lsm, SMCMAX1, SMCREF1, &
+   !$omp& SMCWLT1, VEGTYP, LKSAT, NEXP, dist, INFXSWGT, LKSATFAC, CH_NETRT, &
+   !$omp& SH2OWGT, SLDPTH, soiltyp, elrt, impervfrac) &
+   !$omp& map(from: SICE, INFXSUBRT, SMCMAXRT, SMCREFRT, SMCWLTRT, SMCRT, &
+   !$omp& LKSATRT, NEXPRT, soiltypRT) map(tofrom: LAKE_MSKRT)
+
+   !$omp target teams distribute parallel do collapse(3)
+   do krt=1,NSOIL
+      do j=1,JX
+         do i=1,IX
+            SICE(i,j,krt) = SMC(i,j,krt) - SH2OX(i,j,krt)
+         enddo
+      enddo
+   enddo
+
+   !$omp target teams distribute parallel do collapse(2) &
+   !$omp& private(aggfacyrt,aggfacxrt,ixxrt,jyyrt,krt,kf,lsmvol,smcexcs,watholdcap,smscalefact)
+   do j=1,JX
+      do i=1,IX
+         lsmvol = INFXSRT(i,j) * area_lsm(i,j)
+         do aggfacyrt=AGGFACTRT-1,0,-1
+            do aggfacxrt=AGGFACTRT-1,0,-1
+               ixxrt = i*AGGFACTRT - aggfacxrt
+               jyyrt = j*AGGFACTRT - aggfacyrt
+#ifdef MPP_LAND
+               if(left_id.ge.0) ixxrt = ixxrt+1
+               if(down_id.ge.0) jyyrt = jyyrt+1
+#endif
+               INFXSUBRT(ixxrt,jyyrt) = lsmvol * INFXSWGT(ixxrt,jyyrt) / dist(ixxrt,jyyrt,9)
+               do krt=1,NSOIL
+                  if (SICE(i,j,krt) .gt. 0.) then
+                     SMCMAXRT(ixxrt,jyyrt,krt) = SMCMAX1(i,j) - SICE(i,j,krt)
+                     SMCREFRT(ixxrt,jyyrt,krt) = SMCREF1(i,j) - SICE(i,j,krt)
+                     watholdcap = SMCMAX1(i,j) - SMCWLT1(i,j)
+                     if (SICE(i,j,krt) .le. watholdcap) then
+                        SMCWLTRT(ixxrt,jyyrt,krt) = SMCWLT1(i,j)
+                     else
+                        if (SICE(i,j,krt) .lt. SMCMAX1(i,j)) &
+                           SMCWLTRT(ixxrt,jyyrt,krt) = SMCWLT1(i,j) - (SICE(i,j,krt) - watholdcap)
+                        if (SICE(i,j,krt) .ge. SMCMAX1(i,j)) &
+                           SMCWLTRT(ixxrt,jyyrt,krt) = 0.
+                     endif
+                  else
+                     SMCMAXRT(ixxrt,jyyrt,krt) = SMCMAX1(i,j)
+                     SMCREFRT(ixxrt,jyyrt,krt) = SMCREF1(i,j)
+                     SMCWLTRT(ixxrt,jyyrt,krt) = SMCWLT1(i,j)
+                  endif
+                  if (SMCMAXRT(ixxrt,jyyrt,krt) .gt. 0.) then
+                     SMCRT(ixxrt,jyyrt,krt) = SH2OX(i,j,krt) * SH2OWGT(ixxrt,jyyrt,krt)
+                  else
+                     SMCRT(ixxrt,jyyrt,krt) = 0.001
+                     SMCMAXRT(ixxrt,jyyrt,krt) = 0.001
+                  endif
+                  if (SMCRT(ixxrt,jyyrt,krt) .gt. SMCMAXRT(ixxrt,jyyrt,krt)) then
+                     smcexcs = (SMCRT(ixxrt,jyyrt,krt) - SMCMAXRT(ixxrt,jyyrt,krt)) * SLDPTH(krt)*1000.
+                     SMCRT(ixxrt,jyyrt,krt) = SMCMAXRT(ixxrt,jyyrt,krt)
+                     do kf=krt-1,1,-1
+                        if (smcexcs .gt. 0.) then
+                           SMCRT(ixxrt,jyyrt,kf) = SMCRT(ixxrt,jyyrt,kf) + smcexcs/(SLDPTH(kf)*1000.)
+                           if (SMCRT(ixxrt,jyyrt,kf) .gt. SMCMAXRT(ixxrt,jyyrt,kf)) then
+                              smcexcs = (SMCRT(ixxrt,jyyrt,kf) - SMCMAXRT(ixxrt,jyyrt,kf))*SLDPTH(kf)*1000.
+                              SMCRT(ixxrt,jyyrt,kf) = SMCMAXRT(ixxrt,jyyrt,kf)
+                           else
+                              smcexcs = 0.
+                           endif
+                        endif
+                     enddo
+                     if (smcexcs .gt. 0.) then
+                        INFXSUBRT(ixxrt,jyyrt) = INFXSUBRT(ixxrt,jyyrt) + smcexcs
+                        smcexcs = 0.
+                     endif
+                  endif
+               enddo
+               smscalefact = (SMCRT(ixxrt,jyyrt,NSOIL) - SMCREFRT(ixxrt,jyyrt,NSOIL)) / &
+                             (SMCMAXRT(ixxrt,jyyrt,NSOIL) - SMCREFRT(ixxrt,jyyrt,NSOIL))
+               smscalefact = max(0., smscalefact)
+               smscalefact = min(1., smscalefact)
+               LKSATRT(ixxrt,jyyrt) = LKSAT(i,j) * LKSATFAC(ixxrt,jyyrt) * smscalefact
+               NEXPRT(ixxrt,jyyrt) = NEXP(i,j)
+               if (VEGTYP(i,j) .eq. iswater .and. CH_NETRT(ixxrt,jyyrt) .le. 0) &
+                  LAKE_MSKRT(ixxrt,jyyrt) = -9999
+               soiltypRT(ixxrt,jyyrt) = soiltyp(i,j)
+            enddo
+         enddo
+      enddo
+   enddo
+
+   !$omp target teams distribute parallel do collapse(2)
+   do j=1,JXRT
+      do i=1,IXRT
+         if (elrt(i,j) .lt. -9998.) INFXSUBRT(i,j) = 0.
+      enddo
+   enddo
+   ! Fields that are also permanently mapped by the overland cache must be
+   ! copied back explicitly: target data end only owns the mapping on the
+   ! first call.
+   !$omp target update from(INFXSUBRT, LAKE_MSKRT)
+   !$omp end target data
+
+#ifdef MPP_LAND
+   call MPP_LAND_COM_REAL(INFXSUBRT,IXRT,JXRT,99)
+   call MPP_LAND_COM_REAL(LKSATRT,IXRT,JXRT,99)
+   call MPP_LAND_COM_REAL(NEXPRT,IXRT,JXRT,99)
+   call MPP_LAND_COM_INTEGER(LAKE_MSKRT,IXRT,JXRT,99)
+   do krt = 1, NSOIL
+      call MPP_LAND_COM_REAL(SMCMAXRT(:,:,krt),IXRT,JXRT,99)
+      call MPP_LAND_COM_REAL(SMCRT(:,:,krt),IXRT,JXRT,99)
+      call MPP_LAND_COM_REAL(SMCWLTRT(:,:,krt),IXRT,JXRT,99)
+   enddo
+#endif
+end subroutine disaggregateDomain_gpu
+#endif
+

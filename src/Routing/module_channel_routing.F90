@@ -642,10 +642,10 @@ END SUBROUTINE SUBMUSKINGCUNGE
         INTEGER(kind=int64), INTENT(IN), DIMENSION(NLINKS)    :: LAKENODE !-- outflow from lake used in diffusion scheme
         INTEGER(kind=int64), INTENT(IN), DIMENSION(NLINKS)    :: LINKID   !--  id of channel elements for linked scheme
         !REAL, DIMENSION(NLINKS)                   :: QLateral !--lateral flow
-        REAL, DIMENSION(NLINKS)                   :: QSUM     !--mass bal of node
-        REAL*8, DIMENSION(NLINKS)                   :: QSUM8     !--mass bal of node
-        REAL, DIMENSION(NLAKES)                   :: QLLAKE   !-- lateral inflow to lake in diffusion scheme
-        REAL*8, DIMENSION(NLAKES)                   :: QLLAKE8   !-- lateral inflow to lake in diffusion scheme
+        REAL, ALLOCATABLE, DIMENSION(:)           :: QSUM     !--mass bal of node
+        REAL*8, ALLOCATABLE, DIMENSION(:)         :: QSUM8     !--mass bal of node
+        REAL, ALLOCATABLE, DIMENSION(:)           :: QLLAKE   !-- lateral inflow to lake in diffusion scheme
+        REAL*8, ALLOCATABLE, DIMENSION(:)         :: QLLAKE8   !-- lateral inflow to lake in diffusion scheme
 
         integer, intent(in), dimension(:)     :: lake_lookup  !-- inverse lake index for k->lake mapping
 
@@ -656,8 +656,8 @@ END SUBROUTINE SUBMUSKINGCUNGE
         REAL                        :: bo                     !--critical depth, bnd outflow just for testing
         REAL                        :: AREA,WP                !--wetted area and perimiter for MuskingC. routing
 
-        REAL ,DIMENSION(NLINKS)     :: HLINKTMP,CVOLTMP       !-- temporarily store head values and volume values
-        REAL ,DIMENSION(NLINKS)     :: CD                     !-- critical depth
+        REAL, ALLOCATABLE, DIMENSION(:) :: HLINKTMP,CVOLTMP   !-- temporarily store head/volume values
+        REAL, ALLOCATABLE, DIMENSION(:) :: CD                   !-- critical depth
         real, DIMENSION(IXRT,JXRT)  :: tmp
         real, dimension(nlinks)     :: tmp2
 
@@ -694,6 +694,12 @@ END SUBROUTINE SUBMUSKINGCUNGE
 
         gpu_ok = (NLAKES == 0) .and. (gwBaseSwCRT /= 3)
         kivva_opt = nlst(did)%kivva_channel_option
+
+        ! Heap-allocate the large local work arrays.  Automatic stack arrays
+        ! can overlap in the OpenMP present table at high link counts.
+        allocate(HLINKTMP(NLINKS), CVOLTMP(NLINKS), CD(NLINKS))
+        allocate(QSUM(NLINKS), QSUM8(NLINKS))
+        allocate(QLLAKE(max(1,NLAKES)), QLLAKE8(max(1,NLAKES)))
 
 #ifdef MPP_LAND
        if(my_id == io_id) then
@@ -1695,6 +1701,8 @@ gwOption:   if(gwBaseSwCRT == 3) then
            if(allocated(tmpQLAKEI))  deallocate(tmpQLAKEI)
        endif
 #endif
+        deallocate(HLINKTMP, CVOLTMP, CD)
+        deallocate(QSUM, QSUM8, QLLAKE, QLLAKE8)
 end subroutine drive_CHANNEL
 ! ----------------------------------------------------------------
 

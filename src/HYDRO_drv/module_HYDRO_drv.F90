@@ -1008,6 +1008,105 @@ contains
 
 
 !------------------------------------------------
+#ifdef _OPENMP_GPU
+    subroutine aggregateDomain_gpu(IX,JX,NSOIL,IXRT,JXRT,AGGFACTRT, &
+             surface_water_head_routing,distance_to_neighbor,smcrt,smcmaxrt, &
+             sh2owgt,infxswgt,surface_water_head_lsm,sh2ox,smc,sice)
+#ifdef MPP_LAND
+        use module_mpp_land, only: MPP_LAND_COM_REAL
+#endif
+        implicit none
+        integer, intent(in) :: IX,JX,NSOIL,IXRT,JXRT,AGGFACTRT
+        real, dimension(IXRT,JXRT), intent(in) :: surface_water_head_routing
+        real, dimension(IXRT,JXRT,9), intent(in) :: distance_to_neighbor
+        real, dimension(IXRT,JXRT,NSOIL), intent(in) :: smcrt,smcmaxrt
+        real, dimension(IXRT,JXRT,NSOIL), intent(inout) :: sh2owgt
+        real, dimension(IXRT,JXRT), intent(inout) :: infxswgt
+        real, dimension(IX,JX), intent(out) :: surface_water_head_lsm
+        real, dimension(IX,JX,NSOIL), intent(inout) :: sh2ox
+        real, dimension(IX,JX,NSOIL), intent(in) :: sice
+        real, dimension(IX,JX,NSOIL), intent(out) :: smc
+        integer :: i,j,krt,aggfacyrt,aggfacxrt,ixxrt,jyyrt
+        real :: sfcsum,lsmvol
+        real, dimension(NSOIL) :: sh2oag
+
+        !$omp target data map(to: surface_water_head_routing,distance_to_neighbor, &
+        !$omp& smcrt,smcmaxrt,sice) map(tofrom: sh2owgt,infxswgt,sh2ox,smc) &
+        !$omp& map(from: surface_water_head_lsm)
+        !$omp target teams distribute parallel do collapse(2) &
+        !$omp& private(aggfacyrt,aggfacxrt,ixxrt,jyyrt,krt,sfcsum,lsmvol,sh2oag)
+        do j=1,JX
+           do i=1,IX
+              sfcsum = 0.
+              lsmvol = 0.
+              do krt=1,NSOIL
+                 sh2oag(krt) = 0.
+              enddo
+              do aggfacyrt=AGGFACTRT-1,0,-1
+                 do aggfacxrt=AGGFACTRT-1,0,-1
+                    ixxrt = i*AGGFACTRT-aggfacxrt
+                    jyyrt = j*AGGFACTRT-aggfacyrt
+#ifdef MPP_LAND
+                    if(left_id.ge.0) ixxrt = ixxrt+1
+                    if(down_id.ge.0) jyyrt = jyyrt+1
+#endif
+                    sfcsum = sfcsum + surface_water_head_routing(ixxrt,jyyrt)
+                    lsmvol = lsmvol + surface_water_head_routing(ixxrt,jyyrt) * &
+                         distance_to_neighbor(ixxrt,jyyrt,9)
+                    do krt=1,NSOIL
+                       sh2oag(krt) = sh2oag(krt) + smcrt(ixxrt,jyyrt,krt)
+                    enddo
+                 enddo
+              enddo
+              surface_water_head_lsm(i,j) = sfcsum / real(AGGFACTRT**2,4)
+              do krt=1,NSOIL
+                 sh2ox(i,j,krt) = sh2oag(krt) / real(AGGFACTRT**2,4)
+              enddo
+              do aggfacyrt=AGGFACTRT-1,0,-1
+                 do aggfacxrt=AGGFACTRT-1,0,-1
+                    ixxrt = i*AGGFACTRT-aggfacxrt
+                    jyyrt = j*AGGFACTRT-aggfacyrt
+#ifdef MPP_LAND
+                    if(left_id.ge.0) ixxrt = ixxrt+1
+                    if(down_id.ge.0) jyyrt = jyyrt+1
+#endif
+                    if (lsmvol .gt. 0.) then
+                       infxswgt(ixxrt,jyyrt) = surface_water_head_routing(ixxrt,jyyrt) * &
+                            distance_to_neighbor(ixxrt,jyyrt,9) / lsmvol
+                    else
+                       infxswgt(ixxrt,jyyrt) = 1./real(AGGFACTRT**2,4)
+                    endif
+                    do krt=1,NSOIL
+                       if (sh2ox(i,j,krt) .gt. 0.) then
+                          sh2owgt(ixxrt,jyyrt,krt) = smcrt(ixxrt,jyyrt,krt) / sh2ox(i,j,krt)
+                       else
+                          sh2owgt(ixxrt,jyyrt,krt) = 0.
+                       endif
+                       sh2owgt(ixxrt,jyyrt,krt) = max(1.0e-05, sh2owgt(ixxrt,jyyrt,krt))
+                    enddo
+                 enddo
+              enddo
+           enddo
+        enddo
+
+        !$omp target teams distribute parallel do collapse(3)
+        do krt=1,NSOIL
+           do j=1,JX
+              do i=1,IX
+                 smc(i,j,krt) = sh2ox(i,j,krt) + sice(i,j,krt)
+              enddo
+           enddo
+        enddo
+        !$omp end target data
+#ifdef MPP_LAND
+        call MPP_LAND_COM_REAL(INFXSWGT,IXRT,JXRT,99)
+        do i=1,NSOIL
+           call MPP_LAND_COM_REAL(SH2OWGT(:,:,i),IXRT,JXRT,99)
+        enddo
+#endif
+    end subroutine aggregateDomain_gpu
+#endif
+
     subroutine aggregateDomain(did)
 
 #ifdef MPP_LAND
@@ -1019,6 +1118,19 @@ contains
 
         integer :: i, j, krt, ixxrt, jyyrt, &
             AGGFACYRT, AGGFACXRT
+#ifdef _OPENMP_GPU
+        call aggregateDomain_gpu( RT_DOMAIN(did)%IX, RT_DOMAIN(did)%JX, nlst(did)%NSOIL, &
+             RT_DOMAIN(did)%IXRT, RT_DOMAIN(did)%JXRT, nlst(did)%AGGFACTRT, &
+             rt_domain(did)%overland%control%surface_water_head_routing, &
+             rt_domain(did)%overland%properties%distance_to_neighbor, &
+             rt_domain(did)%subsurface%grid_transform%smcrt, &
+             rt_domain(did)%subsurface%grid_transform%smcmaxrt, &
+             RT_DOMAIN(did)%SH2OWGT, RT_DOMAIN(did)%INFXSWGT, &
+             rt_domain(did)%overland%control%surface_water_head_lsm, &
+             RT_DOMAIN(did)%SH2OX, RT_DOMAIN(did)%SMC, RT_DOMAIN(did)%SICE)
+        return
+#endif
+
 
 #ifdef HYDRO_D
 ! ADCHANGE: Water balance variables
