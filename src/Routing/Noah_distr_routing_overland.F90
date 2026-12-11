@@ -10,6 +10,103 @@
     !           SMCTOT2,suminfxs1,suminfxsrt,smctot1,dsmctot )
 
 
+!-----------------------------------------------------------------------
+! Persistent device-resident cache for overland routing.
+! Static fields are mapped once; hourly fields are synchronized with
+! target update.  Work buffers are zeroed once and after every KRT step.
+!-----------------------------------------------------------------------
+module overland_gpu_cache
+    implicit none
+    logical, save :: ogc_initialized = .false.
+    logical, save :: ogc_retdep_synced = .false.
+    integer, save :: ogc_ix = -1, ogc_jx = -1
+
+    real,    allocatable, save, dimension(:,:,:) :: ogc_gsize, ogc_so8rt
+    integer, allocatable, save, dimension(:,:,:) :: ogc_so8rt_d
+    real,    allocatable, save, dimension(:,:) :: ogc_rough, ogc_retdep
+    integer, allocatable, save, dimension(:,:) :: ogc_ch_net, ogc_lake_mask
+    real,    allocatable, save, dimension(:,:) :: ogc_h, ogc_infx
+    real,    allocatable, save, dimension(:,:) :: ogc_sw_chan, ogc_sw_lake
+    real,    allocatable, save, dimension(:,:) :: ogc_qbdry
+    real,    allocatable, save, dimension(:,:) :: ogc_qsfc_x, ogc_qsfc_y
+    real(8), allocatable, save, dimension(:,:) :: ogc_dh, ogc_dh_tmp, ogc_qbdry_tmp
+    real,    allocatable, save, dimension(:,:) :: ogc_edge
+end module overland_gpu_cache
+
+subroutine init_overland_gpu_cache(ix,jx,ovrt_data)
+    use overland_data
+    use overland_gpu_cache
+    implicit none
+    integer, intent(in) :: ix,jx
+    type (overland_struct), intent(inout) :: ovrt_data
+    integer :: i,j
+
+    if (ogc_initialized .and. ogc_ix == ix .and. ogc_jx == jx) return
+
+    if (ogc_initialized) then
+        !$omp target exit data map(delete: ogc_gsize, ogc_so8rt, ogc_so8rt_d, &
+        !$omp& ogc_rough, ogc_retdep, ogc_ch_net, ogc_lake_mask, ogc_h, ogc_infx, &
+        !$omp& ogc_sw_chan, ogc_sw_lake, ogc_qbdry, ogc_qsfc_x, ogc_qsfc_y, &
+        !$omp& ogc_dh, ogc_dh_tmp, ogc_qbdry_tmp, ogc_edge)
+        deallocate(ogc_gsize, ogc_so8rt, ogc_so8rt_d)
+        deallocate(ogc_rough, ogc_retdep, ogc_ch_net, ogc_lake_mask)
+        deallocate(ogc_h, ogc_infx, ogc_sw_chan, ogc_sw_lake, ogc_qbdry)
+        deallocate(ogc_qsfc_x, ogc_qsfc_y)
+        deallocate(ogc_dh, ogc_dh_tmp, ogc_qbdry_tmp, ogc_edge)
+    endif
+
+    allocate(ogc_gsize(ix,jx,9), ogc_so8rt(ix,jx,8), ogc_so8rt_d(ix,jx,3))
+    allocate(ogc_rough(ix,jx), ogc_retdep(ix,jx))
+    allocate(ogc_ch_net(ix,jx), ogc_lake_mask(ix,jx))
+    allocate(ogc_h(ix,jx), ogc_infx(ix,jx))
+    allocate(ogc_sw_chan(ix,jx), ogc_sw_lake(ix,jx), ogc_qbdry(ix,jx))
+    allocate(ogc_qsfc_x(ix,jx), ogc_qsfc_y(ix,jx))
+    allocate(ogc_dh(ix,jx), ogc_dh_tmp(ix,jx), ogc_qbdry_tmp(ix,jx))
+    allocate(ogc_edge(ix,jx))
+
+    ogc_gsize   = ovrt_data%properties%distance_to_neighbor
+    ogc_so8rt   = ovrt_data%properties%surface_slope
+    ogc_so8rt_d = ovrt_data%properties%max_surface_slope_index
+    ogc_rough   = ovrt_data%properties%roughness
+    ogc_retdep  = ovrt_data%properties%retention_depth
+    ogc_ch_net  = ovrt_data%streams_and_lakes%ch_netrt
+    ogc_lake_mask = ovrt_data%streams_and_lakes%lake_mask
+    ogc_infx    = ovrt_data%control%infiltration_excess
+    ogc_h       = 0.0
+    ogc_sw_chan = ovrt_data%streams_and_lakes%surface_water_to_channel
+    ogc_sw_lake = ovrt_data%streams_and_lakes%surface_water_to_lake
+    ogc_qbdry   = ovrt_data%control%boundary_flux
+    ogc_qsfc_x  = 0.0
+    ogc_qsfc_y  = 0.0
+    ogc_dh      = 0.0
+    ogc_dh_tmp  = 0.0
+    ogc_qbdry_tmp = 0.0
+    ogc_edge    = 0.0
+
+    !$omp target enter data map(to: ogc_gsize, ogc_so8rt, ogc_so8rt_d, &
+    !$omp& ogc_rough, ogc_retdep, ogc_ch_net, ogc_lake_mask) &
+    !$omp& map(alloc: ogc_h, ogc_infx, ogc_sw_chan, ogc_sw_lake, ogc_qbdry, &
+    !$omp& ogc_qsfc_x, ogc_qsfc_y, ogc_dh, ogc_dh_tmp, ogc_qbdry_tmp, ogc_edge)
+
+    !$omp target teams distribute parallel do collapse(2)
+    do j=1,jx
+        do i=1,ix
+            ogc_dh(i,j) = 0.d0
+            ogc_dh_tmp(i,j) = 0.d0
+            ogc_qbdry_tmp(i,j) = 0.d0
+            ogc_edge(i,j) = 0.0
+        enddo
+    enddo
+
+    ogc_initialized = .true.
+    ogc_ix = ix
+    ogc_jx = jx
+    ogc_retdep_synced = .false.
+
+end subroutine init_overland_gpu_cache
+
+
+
 subroutine OverlandRouting( &
     ovrt_data, & ! overland data structure
     DT, &
@@ -440,6 +537,7 @@ END SUBROUTINE OV_RTNG
 !-----------------------------------------------------------------------
 subroutine ov_rtng_gpu(ovrt_data, DT, DTRT_TER, IXRT, JXRT, q_sfcflx_x, q_sfcflx_y)
     use overland_data
+    use overland_gpu_cache
     implicit none
 
     type (overland_struct), intent(inout) :: ovrt_data
@@ -450,47 +548,29 @@ subroutine ov_rtng_gpu(ovrt_data, DT, DTRT_TER, IXRT, JXRT, q_sfcflx_x, q_sfcflx
     INTEGER :: KRT,I,J,ct,ct_out
     REAL    :: DT_FRAC
     REAL(8) :: acc_ch_out, acc_lake_out
-    REAL(8), ALLOCATABLE, DIMENSION(:,:) :: DH, DH_tmp, QBDRY_tmp
-    REAL,    ALLOCATABLE, DIMENSION(:,:) :: edge_adjust
-    REAL,    ALLOCATABLE, DIMENSION(:,:,:) :: gsize_l, so8rt_l
-    INTEGER, ALLOCATABLE, DIMENSION(:,:,:) :: so8rt_d_l
-    REAL,    ALLOCATABLE, DIMENSION(:,:) :: h_l, retdep_l, rough_l, sox_l, soy_l
-    REAL,    ALLOCATABLE, DIMENSION(:,:) :: sw_chan_l, sw_lake_l, qbdry_l
-    INTEGER, ALLOCATABLE, DIMENSION(:,:) :: ch_net_l, lake_mask_l
 
     DT_FRAC = INT(DT/DTRT_TER)
 
-    ALLOCATE(DH(IXRT,JXRT), DH_tmp(IXRT,JXRT), QBDRY_tmp(IXRT,JXRT))
-    ALLOCATE(edge_adjust(IXRT,JXRT))
-    ALLOCATE(gsize_l(IXRT,JXRT,9), so8rt_l(IXRT,JXRT,8), so8rt_d_l(IXRT,JXRT,3))
-    ALLOCATE(h_l(IXRT,JXRT), retdep_l(IXRT,JXRT), rough_l(IXRT,JXRT))
-    ALLOCATE(sox_l(IXRT,JXRT), soy_l(IXRT,JXRT))
-    ALLOCATE(sw_chan_l(IXRT,JXRT), sw_lake_l(IXRT,JXRT), qbdry_l(IXRT,JXRT))
-    ALLOCATE(ch_net_l(IXRT,JXRT), lake_mask_l(IXRT,JXRT))
+    call init_overland_gpu_cache(IXRT,JXRT,ovrt_data)
 
-    gsize_l   = ovrt_data%properties%distance_to_neighbor
-    so8rt_l   = ovrt_data%properties%surface_slope
-    so8rt_d_l = ovrt_data%properties%max_surface_slope_index
-    h_l       = ovrt_data%control%infiltration_excess
-    retdep_l  = ovrt_data%properties%retention_depth
-    rough_l   = ovrt_data%properties%roughness
-    sox_l     = ovrt_data%properties%surface_slope_x
-    soy_l     = ovrt_data%properties%surface_slope_y
-    sw_chan_l = ovrt_data%streams_and_lakes%surface_water_to_channel
-    sw_lake_l = ovrt_data%streams_and_lakes%surface_water_to_lake
-    qbdry_l   = ovrt_data%control%boundary_flux
-    ch_net_l  = ovrt_data%streams_and_lakes%ch_netrt
-    lake_mask_l = ovrt_data%streams_and_lakes%lake_mask
+    ! Hourly host -> device updates (only fields that actually change).
+    ogc_infx    = ovrt_data%control%infiltration_excess
+    ogc_sw_chan = ovrt_data%streams_and_lakes%surface_water_to_channel
+    ogc_sw_lake = ovrt_data%streams_and_lakes%surface_water_to_lake
+    ogc_qbdry   = ovrt_data%control%boundary_flux
+    !$omp target update to(ogc_infx, ogc_sw_chan, ogc_sw_lake, ogc_qbdry)
 
-    q_sfcflx_x = 0.
-    q_sfcflx_y = 0.
+    ! h = infiltration_excess and q_sfcflx = 0 directly on the device.
+    !$omp target teams distribute parallel do collapse(2)
+    do j=1,JXRT
+        do i=1,IXRT
+            ogc_h(i,j) = ogc_infx(i,j)
+            ogc_qsfc_x(i,j) = 0.0
+            ogc_qsfc_y(i,j) = 0.0
+        enddo
+    enddo
+
     ct = 0
-
-!$omp target data map(to: rough_l, gsize_l, so8rt_l, so8rt_d_l, &
-!$omp& sox_l, soy_l, ch_net_l, lake_mask_l) &
-!$omp& map(tofrom: h_l, retdep_l, sw_chan_l, sw_lake_l, qbdry_l, &
-!$omp& q_sfcflx_x, q_sfcflx_y, DH, DH_tmp, QBDRY_tmp, edge_adjust)
-
     DO KRT=1,DT_FRAC
 
         ct_out = 0
@@ -501,21 +581,21 @@ subroutine ov_rtng_gpu(ovrt_data, DT, DTRT_TER, IXRT, JXRT, q_sfcflx_x, q_sfcflx
         DO J=1,JXRT
             DO I=1,IXRT
 
-                IF (ch_net_l(I,J) .ge. 0) THEN
+                IF (ogc_ch_net(I,J) .ge. 0) THEN
                     ct_out = ct_out + 1
-                    retdep_l(I,J) = 5.0
-                    IF (h_l(I,J) .GT. retdep_l(I,J)) THEN
-                        acc_ch_out = acc_ch_out + (h_l(I,J) - retdep_l(I,J))
-                        sw_chan_l(I,J) = sw_chan_l(I,J) + (h_l(I,J) - retdep_l(I,J))
-                        h_l(I,J) = retdep_l(I,J)
+                    ogc_retdep(I,J) = 5.0
+                    IF (ogc_h(I,J) .GT. ogc_retdep(I,J)) THEN
+                        acc_ch_out = acc_ch_out + (ogc_h(I,J) - ogc_retdep(I,J))
+                        ogc_sw_chan(I,J) = ogc_sw_chan(I,J) + (ogc_h(I,J) - ogc_retdep(I,J))
+                        ogc_h(I,J) = ogc_retdep(I,J)
                     END IF
                 END IF
 
-                IF (lake_mask_l(I,J) .gt. 0) THEN
-                    IF (h_l(I,J) .GT. retdep_l(I,J)) THEN
-                        acc_lake_out = acc_lake_out + (h_l(I,J) - retdep_l(I,J))
-                        sw_lake_l(I,J) = sw_lake_l(I,J) + (h_l(I,J) - retdep_l(I,J))
-                        h_l(I,J) = retdep_l(I,J)
+                IF (ogc_lake_mask(I,J) .gt. 0) THEN
+                    IF (ogc_h(I,J) .GT. ogc_retdep(I,J)) THEN
+                        acc_lake_out = acc_lake_out + (ogc_h(I,J) - ogc_retdep(I,J))
+                        ogc_sw_lake(I,J) = ogc_sw_lake(I,J) + (ogc_h(I,J) - ogc_retdep(I,J))
+                        ogc_h(I,J) = ogc_retdep(I,J)
                     END IF
                 END IF
 
@@ -529,37 +609,43 @@ subroutine ov_rtng_gpu(ovrt_data, DT, DTRT_TER, IXRT, JXRT, q_sfcflx_x, q_sfcflx
             ovrt_data%streams_and_lakes%accumulated_surface_water_to_lake + acc_lake_out
 
         CALL ROUTE_OVERLAND1(DTRT_TER, &
-            gsize_l, &
-            h_l, &
-            h_l, &
-            sox_l, &
-            soy_l, &
-            retdep_l, &
-            rough_l, &
+            ogc_gsize, &
+            ogc_h, &
+            ogc_h, &
+            ogc_h, &
+            ogc_h, &
+            ogc_retdep, &
+            ogc_rough, &
             IXRT, JXRT, &
-            qbdry_l, &
+            ogc_qbdry, &
             ovrt_data%control%boundary_flux_total, &
-            so8rt_l, &
-            so8rt_d_l, &
-            q_sfcflx_x, q_sfcflx_y, &
-            DH, DH_tmp, QBDRY_tmp, edge_adjust, .true.)
+            ogc_so8rt, &
+            ogc_so8rt_d, &
+            ogc_qsfc_x, ogc_qsfc_y, &
+            ogc_dh, ogc_dh_tmp, ogc_qbdry_tmp, ogc_edge, .true.)
 
     END DO
 
-!$omp end target data
+    ! Device -> host updates for the fields that changed this hour.
+    !$omp target update from(ogc_h, ogc_sw_chan, ogc_sw_lake, ogc_qbdry, &
+    !$omp& ogc_qsfc_x, ogc_qsfc_y)
 
-    ovrt_data%control%surface_water_head_routing = h_l
-    ovrt_data%properties%retention_depth = retdep_l
-    ovrt_data%streams_and_lakes%surface_water_to_channel = sw_chan_l
-    ovrt_data%streams_and_lakes%surface_water_to_lake = sw_lake_l
-    ovrt_data%control%boundary_flux = qbdry_l
+    ovrt_data%control%surface_water_head_routing = ogc_h
+    ovrt_data%streams_and_lakes%surface_water_to_channel = ogc_sw_chan
+    ovrt_data%streams_and_lakes%surface_water_to_lake = ogc_sw_lake
+    ovrt_data%control%boundary_flux = ogc_qbdry
+    q_sfcflx_x = ogc_qsfc_x
+    q_sfcflx_y = ogc_qsfc_y
 
-    DEALLOCATE(DH, DH_tmp, QBDRY_tmp, edge_adjust)
-    DEALLOCATE(gsize_l, so8rt_l, so8rt_d_l)
-    DEALLOCATE(h_l, retdep_l, rough_l, sox_l, soy_l)
-    DEALLOCATE(sw_chan_l, sw_lake_l, qbdry_l, ch_net_l, lake_mask_l)
+    ! retention_depth is static after the first call (channel cells -> 5 mm).
+    if (.not. ogc_retdep_synced) then
+        !$omp target update from(ogc_retdep)
+        ovrt_data%properties%retention_depth = ogc_retdep
+        ogc_retdep_synced = .true.
+    endif
 
 end subroutine ov_rtng_gpu
+
 
 !DJG ----------------------------------------------------------------
 
@@ -631,6 +717,9 @@ SUBROUTINE ROUTE_OVERLAND1(dt,                                &
     INTEGER  IXX0,JYY0,index, SO8RT_D(XX,YY,3)
     REAL :: tmp_gsize, hsum
     INTEGER :: my_left_id, my_right_id, my_up_id, my_down_id
+    INTEGER :: k, nedge
+    REAL :: adj, dh_new
+    LOGICAL :: multi_proc
 
     !!! Initialize variables
 
@@ -645,17 +734,19 @@ SUBROUTINE ROUTE_OVERLAND1(dt,                                &
     my_up_id    = -1
     my_down_id  = -1
 #endif
+#ifdef MPP_LAND
+    multi_proc = (numprocs > 1)
+#else
+    multi_proc = .false.
+#endif
 
     !!! Begin Routing of Excess Rainfall over the Watershed
 
-    !$omp target teams distribute parallel do collapse(2) if(gpu_ok)
-    do j=1,YY
-        do i=1,XX
-            DH(i,j) = 0.d0
-            DH_tmp(i,j) = 0.d0
-            QBDRY_tmp(i,j) = 0.d0
-        enddo
-    enddo
+    if (.not. gpu_ok) then
+        DH = 0.d0
+        DH_tmp = 0.d0
+        QBDRY_tmp = 0.d0
+    endif
 
     !!! Loop to route water
     !$omp target teams distribute parallel do collapse(2) &
@@ -819,108 +910,130 @@ SUBROUTINE ROUTE_OVERLAND1(dt,                                &
     end do
 
 #ifdef MPP_LAND
-    ! use double precision to solve the underflow problem.
-    if (numprocs > 1) then
+    if (multi_proc) then
         !$omp target update from(DH_tmp,QBDRY_tmp)
-    endif
-    call MPP_LAND_COM_REAL8(DH_tmp,XX,YY,1)
-    call MPP_LAND_COM_REAL8(QBDRY_tmp,XX,YY,1)
-    if (numprocs > 1) then
+        call MPP_LAND_COM_REAL8(DH_tmp,XX,YY,1)
+        call MPP_LAND_COM_REAL8(QBDRY_tmp,XX,YY,1)
         !$omp target update to(DH_tmp,QBDRY_tmp)
     endif
 #endif
 
-    !$omp target teams distribute parallel do collapse(2) if(gpu_ok)
-    do j=1,YY
-        do i=1,XX
-            QBDRY(i,j) = QBDRY(i,j) + QBDRY_tmp(i,j)
-            DH(i,j) = DH(i,j) + DH_tmp(i,j)
+    if (.not. multi_proc) then
+        ! np=1: combine QBDRY/DH, update H, reset work buffers in one kernel.
+        !$omp target teams distribute parallel do collapse(2) private(dh_new) if(gpu_ok)
+        do j=1,YY
+            do i=1,XX
+                dh_new = DH(i,j) + DH_tmp(i,j)
+                QBDRY(i,j) = QBDRY(i,j) + QBDRY_tmp(i,j)
+                H(i,j) = H(i,j) + dh_new
+                DH(i,j) = 0.d0
+                DH_tmp(i,j) = 0.d0
+                QBDRY_tmp(i,j) = 0.d0
+            enddo
         enddo
-    enddo
+    else
+        !$omp target teams distribute parallel do collapse(2) if(gpu_ok)
+        do j=1,YY
+            do i=1,XX
+                QBDRY(i,j) = QBDRY(i,j) + QBDRY_tmp(i,j)
+                DH(i,j) = DH(i,j) + DH_tmp(i,j)
+            enddo
+        enddo
 
 #ifdef MPP_LAND
-    if (numprocs > 1) then
         !$omp target update from(DH,QBDRY)
-    endif
-    call MPP_LAND_COM_REAL8(DH,XX,YY,99)
-    call MPP_LAND_COM_REAL(QBDRY,XX,YY,99)
-    if (numprocs > 1) then
+        call MPP_LAND_COM_REAL8(DH,XX,YY,99)
+        call MPP_LAND_COM_REAL(QBDRY,XX,YY,99)
         !$omp target update to(DH,QBDRY)
-    endif
 #endif
 
-    !$omp target teams distribute parallel do collapse(2) if(gpu_ok)
-    do j=1,YY
-        do i=1,XX
-            H(i,j) = H(i,j) + DH(i,j)
+        !$omp target teams distribute parallel do collapse(2) if(gpu_ok)
+        do j=1,YY
+            do i=1,XX
+                H(i,j) = H(i,j) + DH(i,j)
+                DH(i,j) = 0.d0
+                DH_tmp(i,j) = 0.d0
+                QBDRY_tmp(i,j) = 0.d0
+            enddo
         enddo
-    enddo
+    endif
 
 !!! Scrape the outermost edges
-    !$omp target teams distribute parallel do collapse(2) if(gpu_ok)
-    do j=1,YY
-        do i=1,XX
+    nedge = 2*XX + 2*(YY-2)
+
+    if (.not. multi_proc) then
+        ! np=1: directly adjust only the four boundary strips, one kernel.
+        !$omp target teams distribute parallel do private(i,j,adj) if(gpu_ok)
+        do k=1,nedge
+            if (k .le. XX) then
+                i = k
+                j = 1
+            elseif (k .le. 2*XX) then
+                i = k - XX
+                j = YY
+            elseif (k .le. 2*XX + (YY-2)) then
+                i = 1
+                j = k - 2*XX + 1
+            else
+                i = XX
+                j = k - 2*XX - (YY-2) + 1
+            endif
+            if (H(i,j) .gt. retent_dep(i,j)) then
+                adj = H(i,j) - retent_dep(i,j)
+                QBDRY(i,j) = QBDRY(i,j) - adj
+                H(i,j) = H(i,j) - adj
+            endif
+        enddo
+    else
+        ! np>1: keep edge_adjust + halo exchange, touch only the boundary strips.
+        !$omp target teams distribute parallel do private(i,j,adj) if(gpu_ok)
+        do k=1,nedge
+            if (k .le. XX) then
+                i = k
+                j = 1
+            elseif (k .le. 2*XX) then
+                i = k - XX
+                j = YY
+            elseif (k .le. 2*XX + (YY-2)) then
+                i = 1
+                j = k - 2*XX + 1
+            else
+                i = XX
+                j = k - 2*XX - (YY-2) + 1
+            endif
+            edge_adjust(i,j) = 0.0
+            if (H(i,j) .gt. retent_dep(i,j)) then
+                edge_adjust(i,j) = H(i,j) - retent_dep(i,j)
+            endif
+        enddo
+
+#ifdef MPP_LAND
+        !$omp target update from(edge_adjust)
+        call MPP_LAND_COM_REAL(edge_adjust,XX,YY,99)
+        !$omp target update to(edge_adjust)
+#endif
+
+        !$omp target teams distribute parallel do private(i,j,adj) if(gpu_ok)
+        do k=1,nedge
+            if (k .le. XX) then
+                i = k
+                j = 1
+            elseif (k .le. 2*XX) then
+                i = k - XX
+                j = YY
+            elseif (k .le. 2*XX + (YY-2)) then
+                i = 1
+                j = k - 2*XX + 1
+            else
+                i = XX
+                j = k - 2*XX - (YY-2) + 1
+            endif
+            adj = edge_adjust(i,j)
+            QBDRY(i,j) = QBDRY(i,j) - adj
+            H(i,j) = H(i,j) - adj
             edge_adjust(i,j) = 0.0
         enddo
-    enddo
-
-    !$omp target teams distribute parallel do if(gpu_ok)
-    do j=1,YY,YY-1
-       do i=1,XX
-#ifdef MPP_LAND
-      if( ((i.eq.XX).and.(my_right_id .lt. 0)) .or. &
-          ((i.eq.1) .and.(my_left_id  .lt. 0)) .or. &
-          ((j.eq.1) .and.(my_down_id  .lt. 0)) .or. &
-          ((j.eq.YY).and.(my_up_id    .lt. 0)) ) then
-#else
-          if ((i.eq.XX).or.(i.eq.1).or.(j.eq.1)   &
-               .or.(j.eq.YY )) then
-#endif
-              if (h(i,j) .GT. retent_dep(i,j)) then
-                 edge_adjust(i,j) = h(i,j) - retent_dep(i,j) ! positive mm
-              end if
-
-          end if
-       end do
-    end do
-
-    !$omp target teams distribute parallel do if(gpu_ok)
-    do i=1,XX,XX-1
-       do j=1,YY
-#ifdef MPP_LAND
-      if( ((i.eq.XX).and.(my_right_id .lt. 0)) .or. &
-          ((i.eq.1) .and.(my_left_id  .lt. 0)) .or. &
-          ((j.eq.1) .and.(my_down_id  .lt. 0)) .or. &
-          ((j.eq.YY).and.(my_up_id    .lt. 0)) ) then
-#else
-          if ((i.eq.XX).or.(i.eq.1).or.(j.eq.1)   &
-               .or.(j.eq.YY )) then
-#endif
-              if (h(i,j) .GT. retent_dep(i,j)) then
-                 edge_adjust(i,j) = h(i,j) - retent_dep(i,j) ! positive mm
-              end if
-
-          end if
-       end do
-    end do
-
-#ifdef MPP_LAND
-    if (numprocs > 1) then
-        !$omp target update from(edge_adjust)
     endif
-    call MPP_LAND_COM_REAL(edge_adjust,XX,YY,99)
-    if (numprocs > 1) then
-        !$omp target update to(edge_adjust)
-    endif
-#endif
-
-    !$omp target teams distribute parallel do collapse(2) if(gpu_ok)
-    do j=1,YY
-        do i=1,XX
-            QBDRY(i,j) = QBDRY(i,j) - edge_adjust(i,j)
-            H(i,j) = H(i,j) - edge_adjust(i,j)
-        enddo
-    enddo
 
 !!! End outermost edge scrape
 
