@@ -1348,7 +1348,7 @@ subroutine disaggregateDomain_gpu(IX, JX, NSOIL, IXRT, JXRT, AGGFACTRT, &
                               SMCWLTRT, SMCRT, LAKE_MSKRT, LKSATRT, NEXPRT,  &
                               SLDPTH, soiltypRT, soiltyp, elrt, iswater, impervfrac, imperv_adj)
 #ifdef MPP_LAND
-   use module_mpp_land, only: left_id, down_id, MPP_LAND_COM_REAL, MPP_LAND_COM_INTEGER
+   use module_mpp_land, only: left_id, down_id, MPP_LAND_COM_REAL, MPP_LAND_COM_INTEGER, numprocs
 #endif
    use routing_gpu_persistent, only: rg_disagg_mapped, rg_infx_resident
    implicit none
@@ -1473,19 +1473,21 @@ subroutine disaggregateDomain_gpu(IX, JX, NSOIL, IXRT, JXRT, AGGFACTRT, &
       enddo
    enddo
 #ifdef MPP_LAND
-   !$omp target update from(INFXSUBRT, LKSATRT, NEXPRT, LAKE_MSKRT)
-   call MPP_LAND_COM_REAL(INFXSUBRT,IXRT,JXRT,99)
-   call MPP_LAND_COM_REAL(LKSATRT,IXRT,JXRT,99)
-   call MPP_LAND_COM_REAL(NEXPRT,IXRT,JXRT,99)
-   call MPP_LAND_COM_INTEGER(LAKE_MSKRT,IXRT,JXRT,99)
-   !$omp target update to(INFXSUBRT, LKSATRT, NEXPRT, LAKE_MSKRT)
-   do krt = 1, NSOIL
-      !$omp target update from(SMCMAXRT(:,:,krt),SMCRT(:,:,krt),SMCWLTRT(:,:,krt))
-      call MPP_LAND_COM_REAL(SMCMAXRT(:,:,krt),IXRT,JXRT,99)
-      call MPP_LAND_COM_REAL(SMCRT(:,:,krt),IXRT,JXRT,99)
-      call MPP_LAND_COM_REAL(SMCWLTRT(:,:,krt),IXRT,JXRT,99)
-      !$omp target update to(SMCMAXRT(:,:,krt),SMCRT(:,:,krt),SMCWLTRT(:,:,krt))
-   enddo
+   if (numprocs .gt. 1) then
+      !$omp target update from(INFXSUBRT, LKSATRT, NEXPRT, LAKE_MSKRT)
+      call MPP_LAND_COM_REAL(INFXSUBRT,IXRT,JXRT,99)
+      call MPP_LAND_COM_REAL(LKSATRT,IXRT,JXRT,99)
+      call MPP_LAND_COM_REAL(NEXPRT,IXRT,JXRT,99)
+      call MPP_LAND_COM_INTEGER(LAKE_MSKRT,IXRT,JXRT,99)
+      !$omp target update to(INFXSUBRT, LKSATRT, NEXPRT, LAKE_MSKRT)
+      do krt = 1, NSOIL
+         !$omp target update from(SMCMAXRT(:,:,krt),SMCRT(:,:,krt),SMCWLTRT(:,:,krt))
+         call MPP_LAND_COM_REAL(SMCMAXRT(:,:,krt),IXRT,JXRT,99)
+         call MPP_LAND_COM_REAL(SMCRT(:,:,krt),IXRT,JXRT,99)
+         call MPP_LAND_COM_REAL(SMCWLTRT(:,:,krt),IXRT,JXRT,99)
+         !$omp target update to(SMCMAXRT(:,:,krt),SMCRT(:,:,krt),SMCWLTRT(:,:,krt))
+      enddo
+   endif
 #endif
 end subroutine disaggregateDomain_gpu
 #endif
