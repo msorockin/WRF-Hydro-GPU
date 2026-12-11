@@ -254,6 +254,9 @@ subroutine ov_rtng( &
 
     REAL, DIMENSION(IXRT,JXRT)	:: INFXS_FRAC
     REAL	:: DT_FRAC,SUM_INFXS,sum_head
+    LOGICAL :: gpu_ok
+    REAL(8), ALLOCATABLE, DIMENSION(:,:) :: DH, DH_tmp, QBDRY_tmp
+    REAL,    ALLOCATABLE, DIMENSION(:,:) :: edge_adjust
     !INTEGER SO8RT_D(IXRT,JXRT,3), rt_option
 
     !DJG ----------------------------------------------------------------------
@@ -263,6 +266,17 @@ subroutine ov_rtng( &
     !DJG  Compute the number of time steps based on NOAH DT and routing DTRT_TER
 
     DT_FRAC=INT(DT/DTRT_TER)
+
+#ifdef _OPENMP_GPU
+    if (rt_option == 1) then
+        call ov_rtng_gpu(ovrt_data, DT, DTRT_TER, IXRT, JXRT, q_sfcflx_x, q_sfcflx_y)
+        return
+    endif
+#endif
+
+    gpu_ok = .false.
+    ALLOCATE(DH(IXRT,JXRT), DH_tmp(IXRT,JXRT), QBDRY_tmp(IXRT,JXRT))
+    ALLOCATE(edge_adjust(IXRT,JXRT))
 
 #ifdef HYDRO_D
     write(6,*) "OV_RTNG  DT_FRAC, DT, DTRT_TER",DT_FRAC, DT, DTRT_TER
@@ -386,7 +400,8 @@ subroutine ov_rtng( &
                 ovrt_data%control%boundary_flux_total,    &
                 ovrt_data%properties%surface_slope, &
                 ovrt_data%properties%max_surface_slope_index, &
-                q_sfcflx_x, q_sfcflx_y)
+                q_sfcflx_x, q_sfcflx_y, &
+                DH, DH_tmp, QBDRY_tmp, edge_adjust, gpu_ok)
         else
             CALL ROUTE_OVERLAND2(DTRT_TER, &
                 ovrt_data%properties%distance_to_neighbor, &
@@ -404,6 +419,8 @@ subroutine ov_rtng( &
 
     END DO          ! END routing time steps
 
+    DEALLOCATE(DH, DH_tmp, QBDRY_tmp, edge_adjust)
+
 #ifdef HYDRO_D
     print *, "End of OV_routing call..."
 #endif
@@ -416,6 +433,134 @@ subroutine ov_rtng( &
     !DJG ----------------------------------------------------------------
 END SUBROUTINE OV_RTNG
 
+!-----------------------------------------------------------------------
+! GPU implementation of overland routing for rt_option == 1.
+! All 2D/3D fields are copied to local arrays once per hourly call and
+! stay resident on the device for the whole KRT loop.
+!-----------------------------------------------------------------------
+subroutine ov_rtng_gpu(ovrt_data, DT, DTRT_TER, IXRT, JXRT, q_sfcflx_x, q_sfcflx_y)
+    use overland_data
+    implicit none
+
+    type (overland_struct), intent(inout) :: ovrt_data
+    INTEGER, INTENT(IN) :: IXRT,JXRT
+    REAL,    INTENT(IN) :: DT,DTRT_TER
+    REAL, INTENT(INOUT), DIMENSION(IXRT,JXRT) :: q_sfcflx_x,q_sfcflx_y
+
+    INTEGER :: KRT,I,J,ct,ct_out
+    REAL    :: DT_FRAC
+    REAL(8) :: acc_ch_out, acc_lake_out
+    REAL(8), ALLOCATABLE, DIMENSION(:,:) :: DH, DH_tmp, QBDRY_tmp
+    REAL,    ALLOCATABLE, DIMENSION(:,:) :: edge_adjust
+    REAL,    ALLOCATABLE, DIMENSION(:,:,:) :: gsize_l, so8rt_l
+    INTEGER, ALLOCATABLE, DIMENSION(:,:,:) :: so8rt_d_l
+    REAL,    ALLOCATABLE, DIMENSION(:,:) :: h_l, retdep_l, rough_l, sox_l, soy_l
+    REAL,    ALLOCATABLE, DIMENSION(:,:) :: sw_chan_l, sw_lake_l, qbdry_l
+    INTEGER, ALLOCATABLE, DIMENSION(:,:) :: ch_net_l, lake_mask_l
+
+    DT_FRAC = INT(DT/DTRT_TER)
+
+    ALLOCATE(DH(IXRT,JXRT), DH_tmp(IXRT,JXRT), QBDRY_tmp(IXRT,JXRT))
+    ALLOCATE(edge_adjust(IXRT,JXRT))
+    ALLOCATE(gsize_l(IXRT,JXRT,9), so8rt_l(IXRT,JXRT,8), so8rt_d_l(IXRT,JXRT,3))
+    ALLOCATE(h_l(IXRT,JXRT), retdep_l(IXRT,JXRT), rough_l(IXRT,JXRT))
+    ALLOCATE(sox_l(IXRT,JXRT), soy_l(IXRT,JXRT))
+    ALLOCATE(sw_chan_l(IXRT,JXRT), sw_lake_l(IXRT,JXRT), qbdry_l(IXRT,JXRT))
+    ALLOCATE(ch_net_l(IXRT,JXRT), lake_mask_l(IXRT,JXRT))
+
+    gsize_l   = ovrt_data%properties%distance_to_neighbor
+    so8rt_l   = ovrt_data%properties%surface_slope
+    so8rt_d_l = ovrt_data%properties%max_surface_slope_index
+    h_l       = ovrt_data%control%infiltration_excess
+    retdep_l  = ovrt_data%properties%retention_depth
+    rough_l   = ovrt_data%properties%roughness
+    sox_l     = ovrt_data%properties%surface_slope_x
+    soy_l     = ovrt_data%properties%surface_slope_y
+    sw_chan_l = ovrt_data%streams_and_lakes%surface_water_to_channel
+    sw_lake_l = ovrt_data%streams_and_lakes%surface_water_to_lake
+    qbdry_l   = ovrt_data%control%boundary_flux
+    ch_net_l  = ovrt_data%streams_and_lakes%ch_netrt
+    lake_mask_l = ovrt_data%streams_and_lakes%lake_mask
+
+    q_sfcflx_x = 0.
+    q_sfcflx_y = 0.
+    ct = 0
+
+!$omp target data map(to: rough_l, gsize_l, so8rt_l, so8rt_d_l, &
+!$omp& sox_l, soy_l, ch_net_l, lake_mask_l) &
+!$omp& map(tofrom: h_l, retdep_l, sw_chan_l, sw_lake_l, qbdry_l, &
+!$omp& q_sfcflx_x, q_sfcflx_y, DH, DH_tmp, QBDRY_tmp, edge_adjust)
+
+    DO KRT=1,DT_FRAC
+
+        ct_out = 0
+        acc_ch_out = 0.d0
+        acc_lake_out = 0.d0
+        !$omp target teams distribute parallel do collapse(2) &
+        !$omp& reduction(+:ct_out,acc_ch_out,acc_lake_out)
+        DO J=1,JXRT
+            DO I=1,IXRT
+
+                IF (ch_net_l(I,J) .ge. 0) THEN
+                    ct_out = ct_out + 1
+                    retdep_l(I,J) = 5.0
+                    IF (h_l(I,J) .GT. retdep_l(I,J)) THEN
+                        acc_ch_out = acc_ch_out + (h_l(I,J) - retdep_l(I,J))
+                        sw_chan_l(I,J) = sw_chan_l(I,J) + (h_l(I,J) - retdep_l(I,J))
+                        h_l(I,J) = retdep_l(I,J)
+                    END IF
+                END IF
+
+                IF (lake_mask_l(I,J) .gt. 0) THEN
+                    IF (h_l(I,J) .GT. retdep_l(I,J)) THEN
+                        acc_lake_out = acc_lake_out + (h_l(I,J) - retdep_l(I,J))
+                        sw_lake_l(I,J) = sw_lake_l(I,J) + (h_l(I,J) - retdep_l(I,J))
+                        h_l(I,J) = retdep_l(I,J)
+                    END IF
+                END IF
+
+            END DO
+        END DO
+
+        ct = ct + ct_out
+        ovrt_data%streams_and_lakes%accumulated_surface_water_to_channel = &
+            ovrt_data%streams_and_lakes%accumulated_surface_water_to_channel + acc_ch_out
+        ovrt_data%streams_and_lakes%accumulated_surface_water_to_lake = &
+            ovrt_data%streams_and_lakes%accumulated_surface_water_to_lake + acc_lake_out
+
+        CALL ROUTE_OVERLAND1(DTRT_TER, &
+            gsize_l, &
+            h_l, &
+            h_l, &
+            sox_l, &
+            soy_l, &
+            retdep_l, &
+            rough_l, &
+            IXRT, JXRT, &
+            qbdry_l, &
+            ovrt_data%control%boundary_flux_total, &
+            so8rt_l, &
+            so8rt_d_l, &
+            q_sfcflx_x, q_sfcflx_y, &
+            DH, DH_tmp, QBDRY_tmp, edge_adjust, .true.)
+
+    END DO
+
+!$omp end target data
+
+    ovrt_data%control%surface_water_head_routing = h_l
+    ovrt_data%properties%retention_depth = retdep_l
+    ovrt_data%streams_and_lakes%surface_water_to_channel = sw_chan_l
+    ovrt_data%streams_and_lakes%surface_water_to_lake = sw_lake_l
+    ovrt_data%control%boundary_flux = qbdry_l
+
+    DEALLOCATE(DH, DH_tmp, QBDRY_tmp, edge_adjust)
+    DEALLOCATE(gsize_l, so8rt_l, so8rt_d_l)
+    DEALLOCATE(h_l, retdep_l, rough_l, sox_l, soy_l)
+    DEALLOCATE(sw_chan_l, sw_lake_l, qbdry_l, ch_net_l, lake_mask_l)
+
+end subroutine ov_rtng_gpu
+
 !DJG ----------------------------------------------------------------
 
 !DJG     SUBROUTINE ROUTE_OVERLAND1
@@ -424,7 +569,8 @@ END SUBROUTINE OV_RTNG
 SUBROUTINE ROUTE_OVERLAND1(dt,                                &
         &          gsize,h,qsfc,sox,soy,                                   &
         &     retent_dep,dist_rough,XX,YY,QBDRY,QBDRYT,SO8RT,SO8RT_D,      &
-        &     q_sfcflx_x,q_sfcflx_y)
+        &     q_sfcflx_x,q_sfcflx_y,                                       &
+        &     DH, DH_tmp, QBDRY_tmp, edge_adjust, gpu_ok)
     !!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
     !
     !  Subroutine to route excess rainfall over the watershed
@@ -445,7 +591,7 @@ SUBROUTINE ROUTE_OVERLAND1(dt,                                &
 #ifdef MPP_LAND
     use module_mpp_land, only: left_id,down_id,right_id, &
         up_id,mpp_land_com_real, my_id, mpp_land_com_real8,&
-        mpp_land_sync
+        mpp_land_sync, numprocs
 #endif
 
     IMPLICIT NONE
@@ -468,33 +614,53 @@ SUBROUTINE ROUTE_OVERLAND1(dt,                                &
     REAL, INTENT(INOUT), DIMENSION(XX,YY) :: q_sfcflx_x, q_sfcflx_y
     REAL, INTENT(INOUT) :: QBDRYT
     REAL, INTENT(IN), DIMENSION(XX,YY,8) :: SO8RT
-    REAL*8, DIMENSION(XX,YY) :: QBDRY_tmp, DH
-    REAL*8, DIMENSION(XX,YY) :: DH_tmp
-    REAL, DIMENSION(XX,YY) :: edge_adjust ! mm
+    REAL*8, DIMENSION(XX,YY), INTENT(INOUT) :: QBDRY_tmp, DH
+    REAL*8, DIMENSION(XX,YY), INTENT(INOUT) :: DH_tmp
+    REAL, DIMENSION(XX,YY), INTENT(INOUT) :: edge_adjust ! mm
+    LOGICAL, INTENT(IN) :: gpu_ok
 
     !!! Declare Local Variables
 
     REAL :: dhdx,dhdy,alfax,alfay
     REAL :: hh53,qqsfc,hh,dt_new,hmax
-    REAL :: sfx,sfy
+    REAL :: sfx,sfy,sfx_max,sfx_c
     REAL :: tmp_adjust
 
     INTEGER :: i,j
     REAL IXX8,IYY8
     INTEGER  IXX0,JYY0,index, SO8RT_D(XX,YY,3)
-    REAL :: tmp_gsize, hsum, tmp_gsize_arr(9)
+    REAL :: tmp_gsize, hsum
+    INTEGER :: my_left_id, my_right_id, my_up_id, my_down_id
 
     !!! Initialize variables
 
-
+#ifdef MPP_LAND
+    my_left_id  = left_id
+    my_right_id = right_id
+    my_up_id    = up_id
+    my_down_id  = down_id
+#else
+    my_left_id  = -1
+    my_right_id = -1
+    my_up_id    = -1
+    my_down_id  = -1
+#endif
 
     !!! Begin Routing of Excess Rainfall over the Watershed
 
-    DH=0.
-    DH_tmp=0.
-    QBDRY_tmp =0.
+    !$omp target teams distribute parallel do collapse(2) if(gpu_ok)
+    do j=1,YY
+        do i=1,XX
+            DH(i,j) = 0.d0
+            DH_tmp(i,j) = 0.d0
+            QBDRY_tmp(i,j) = 0.d0
+        enddo
+    enddo
 
     !!! Loop to route water
+    !$omp target teams distribute parallel do collapse(2) &
+    !$omp& private(IXX0,JYY0,index,tmp_gsize,sfx,sfx_max,sfx_c,hmax,alfax,hh,hh53,qqsfc,tmp_adjust) &
+    !$omp& reduction(+:QBDRYT) if(gpu_ok)
     do j=2,YY-1
         do i=2,XX-1
             if (h(I,J).GT.retent_dep(I,J)) then
@@ -505,8 +671,67 @@ SUBROUTINE ROUTE_OVERLAND1(dt,                                &
                 sfx = so8RT(i,j,index)-(h(IXX0,JYY0)-h(i,j))*0.001*tmp_gsize
                 hmax = h(i,j)*0.001  !Specify max head for mass flux limit...
                 if(sfx .lt. 1E-20) then
-                    tmp_gsize_arr = gsize(i,j,:)
-                    call GETMAX8DIR(IXX0,JYY0,I,J,H,RETENT_DEP,so8rt,tmp_gsize_arr,sfx,XX,YY)
+                    IXX0 = -1
+                    JYY0 = -1
+                    sfx_max = 0.0
+
+                    sfx_c = so8rt(i,j,1) - (h(i,j+1)-h(i,j))*0.001/gsize(i,j,1)
+                    if (sfx_c .gt. 0.0 .and. sfx_max .lt. sfx_c) then
+                        IXX0 = i
+                        JYY0 = j+1
+                        sfx_max = sfx_c
+                    endif
+
+                    sfx_c = so8rt(i,j,2) - (h(i+1,j+1)-h(i,j))*0.001/gsize(i,j,2)
+                    if (sfx_c .gt. 0.0 .and. sfx_max .lt. sfx_c) then
+                        IXX0 = i+1
+                        JYY0 = j+1
+                        sfx_max = sfx_c
+                    endif
+
+                    sfx_c = so8rt(i,j,3) - (h(i+1,j)-h(i,j))*0.001/gsize(i,j,3)
+                    if (sfx_c .gt. 0.0 .and. sfx_max .lt. sfx_c) then
+                        IXX0 = i+1
+                        JYY0 = j
+                        sfx_max = sfx_c
+                    endif
+
+                    sfx_c = so8rt(i,j,4) - (h(i+1,j-1)-h(i,j))*0.001/gsize(i,j,4)
+                    if (sfx_c .gt. 0.0 .and. sfx_max .lt. sfx_c) then
+                        IXX0 = i+1
+                        JYY0 = j-1
+                        sfx_max = sfx_c
+                    endif
+
+                    sfx_c = so8rt(i,j,5) - (h(i,j-1)-h(i,j))*0.001/gsize(i,j,5)
+                    if (sfx_c .gt. 0.0 .and. sfx_max .lt. sfx_c) then
+                        IXX0 = i
+                        JYY0 = j-1
+                        sfx_max = sfx_c
+                    endif
+
+                    sfx_c = so8rt(i,j,6) - (h(i-1,j-1)-h(i,j))*0.001/gsize(i,j,6)
+                    if (sfx_c .gt. 0.0 .and. sfx_max .lt. sfx_c) then
+                        IXX0 = i-1
+                        JYY0 = j-1
+                        sfx_max = sfx_c
+                    endif
+
+                    sfx_c = so8rt(i,j,7) - (h(i-1,j)-h(i,j))*0.001/gsize(i,j,7)
+                    if (sfx_c .gt. 0.0 .and. sfx_max .lt. sfx_c) then
+                        IXX0 = i-1
+                        JYY0 = j
+                        sfx_max = sfx_c
+                    endif
+
+                    sfx_c = so8rt(i,j,8) - (h(i-1,j+1)-h(i,j))*0.001/gsize(i,j,8)
+                    if (sfx_c .gt. 0.0 .and. sfx_max .lt. sfx_c) then
+                        IXX0 = i-1
+                        JYY0 = j+1
+                        sfx_max = sfx_c
+                    endif
+
+                    sfx = sfx_max
                 end if
                 if(IXX0 > 0) then  ! do the rest if the lowest grid can be found.
                     if(sfx .lt. 1E-20) then
@@ -561,24 +786,27 @@ SUBROUTINE ROUTE_OVERLAND1(dt,                                &
                         tmp_adjust = h(i,j)
                     end if
                     DH(i,j) = DH(i,j)-tmp_adjust
+                    !$omp atomic update
                     DH_tmp(ixx0,jyy0) = DH_tmp(ixx0,jyy0) + tmp_adjust
                     !yw end change
 
                     !DG Boundary adjustments here
                     !DG Constant Flux Condition
 #ifdef MPP_LAND
-                    if( ((ixx0.eq.XX).and.(right_id .lt. 0)) .or. &
-                            ((ixx0.eq.1) .and.(left_id  .lt. 0)) .or. &
-                            ((jyy0.eq.1) .and.(down_id  .lt. 0)) .or. &
-                            ((JYY0.eq.YY).and.(up_id    .lt. 0)) ) then
+                    if( ((ixx0.eq.XX).and.(my_right_id .lt. 0)) .or. &
+                            ((ixx0.eq.1) .and.(my_left_id  .lt. 0)) .or. &
+                            ((jyy0.eq.1) .and.(my_down_id  .lt. 0)) .or. &
+                            ((JYY0.eq.YY).and.(my_up_id    .lt. 0)) ) then
                         !QBDRY_tmp(IXX0,JYY0)=QBDRY_tmp(IXX0,JYY0) - qqsfc*1000.
 #else
                         if ((ixx0.eq.XX).or.(ixx0.eq.1).or.(jyy0.eq.1)   &
                                 .or.(JYY0.eq.YY )) then
                             !QBDRY(IXX0,JYY0)=QBDRY(IXX0,JYY0) - qqsfc*1000.
 #endif
+                            !$omp atomic update
                             QBDRY_tmp(IXX0,JYY0)=QBDRY_tmp(IXX0,JYY0) - qqsfc*1000.
                             QBDRYT=QBDRYT - qqsfc
+                            !$omp atomic update
                             DH_tmp(IXX0,JYY0)= DH_tmp(IXX0,JYY0)-tmp_adjust
 
                         end if
@@ -592,28 +820,58 @@ SUBROUTINE ROUTE_OVERLAND1(dt,                                &
 
 #ifdef MPP_LAND
     ! use double precision to solve the underflow problem.
+    if (numprocs > 1) then
+        !$omp target update from(DH_tmp,QBDRY_tmp)
+    endif
     call MPP_LAND_COM_REAL8(DH_tmp,XX,YY,1)
     call MPP_LAND_COM_REAL8(QBDRY_tmp,XX,YY,1)
+    if (numprocs > 1) then
+        !$omp target update to(DH_tmp,QBDRY_tmp)
+    endif
 #endif
-    QBDRY = QBDRY + QBDRY_tmp
-    DH = DH+DH_tmp
+
+    !$omp target teams distribute parallel do collapse(2) if(gpu_ok)
+    do j=1,YY
+        do i=1,XX
+            QBDRY(i,j) = QBDRY(i,j) + QBDRY_tmp(i,j)
+            DH(i,j) = DH(i,j) + DH_tmp(i,j)
+        enddo
+    enddo
 
 #ifdef MPP_LAND
+    if (numprocs > 1) then
+        !$omp target update from(DH,QBDRY)
+    endif
     call MPP_LAND_COM_REAL8(DH,XX,YY,99)
     call MPP_LAND_COM_REAL(QBDRY,XX,YY,99)
+    if (numprocs > 1) then
+        !$omp target update to(DH,QBDRY)
+    endif
 #endif
 
-    H = H + DH
+    !$omp target teams distribute parallel do collapse(2) if(gpu_ok)
+    do j=1,YY
+        do i=1,XX
+            H(i,j) = H(i,j) + DH(i,j)
+        enddo
+    enddo
 
 !!! Scrape the outermost edges
-edge_adjust = 0.0
-do j=1,YY,YY-1
-   do i=1,XX
+    !$omp target teams distribute parallel do collapse(2) if(gpu_ok)
+    do j=1,YY
+        do i=1,XX
+            edge_adjust(i,j) = 0.0
+        enddo
+    enddo
+
+    !$omp target teams distribute parallel do if(gpu_ok)
+    do j=1,YY,YY-1
+       do i=1,XX
 #ifdef MPP_LAND
-      if( ((i.eq.XX).and.(right_id .lt. 0)) .or. &
-          ((i.eq.1) .and.(left_id  .lt. 0)) .or. &
-          ((j.eq.1) .and.(down_id  .lt. 0)) .or. &
-          ((j.eq.YY).and.(up_id    .lt. 0)) ) then
+      if( ((i.eq.XX).and.(my_right_id .lt. 0)) .or. &
+          ((i.eq.1) .and.(my_left_id  .lt. 0)) .or. &
+          ((j.eq.1) .and.(my_down_id  .lt. 0)) .or. &
+          ((j.eq.YY).and.(my_up_id    .lt. 0)) ) then
 #else
           if ((i.eq.XX).or.(i.eq.1).or.(j.eq.1)   &
                .or.(j.eq.YY )) then
@@ -623,16 +881,17 @@ do j=1,YY,YY-1
               end if
 
           end if
-   end do
-end do
+       end do
+    end do
 
-do i=1,XX,XX-1
-   do j=1,YY
+    !$omp target teams distribute parallel do if(gpu_ok)
+    do i=1,XX,XX-1
+       do j=1,YY
 #ifdef MPP_LAND
-      if( ((i.eq.XX).and.(right_id .lt. 0)) .or. &
-          ((i.eq.1) .and.(left_id  .lt. 0)) .or. &
-          ((j.eq.1) .and.(down_id  .lt. 0)) .or. &
-          ((j.eq.YY).and.(up_id    .lt. 0)) ) then
+      if( ((i.eq.XX).and.(my_right_id .lt. 0)) .or. &
+          ((i.eq.1) .and.(my_left_id  .lt. 0)) .or. &
+          ((j.eq.1) .and.(my_down_id  .lt. 0)) .or. &
+          ((j.eq.YY).and.(my_up_id    .lt. 0)) ) then
 #else
           if ((i.eq.XX).or.(i.eq.1).or.(j.eq.1)   &
                .or.(j.eq.YY )) then
@@ -642,15 +901,27 @@ do i=1,XX,XX-1
               end if
 
           end if
-   end do
-end do
-
+       end do
+    end do
 
 #ifdef MPP_LAND
+    if (numprocs > 1) then
+        !$omp target update from(edge_adjust)
+    endif
     call MPP_LAND_COM_REAL(edge_adjust,XX,YY,99)
+    if (numprocs > 1) then
+        !$omp target update to(edge_adjust)
+    endif
 #endif
-    QBDRY = QBDRY - edge_adjust ! making this negative term more negative
-    H = H - edge_adjust ! making this positive term less positive
+
+    !$omp target teams distribute parallel do collapse(2) if(gpu_ok)
+    do j=1,YY
+        do i=1,XX
+            QBDRY(i,j) = QBDRY(i,j) - edge_adjust(i,j)
+            H(i,j) = H(i,j) - edge_adjust(i,j)
+        enddo
+    enddo
+
 !!! End outermost edge scrape
 
     return

@@ -1275,6 +1275,7 @@ contains
       != 1   get the sum of the boundary value.
       real in_out_data(nx,ny)
 
+      if (numprocs == 1) return
       call MPP_LAND_LR_COM(in_out_data,NX,NY,flag)
       call MPP_LAND_UB_COM(in_out_data,NX,NY,flag)
 
@@ -1287,6 +1288,7 @@ contains
       != 1   get the sum of the boundary value.
       real*8 in_out_data(nx,ny)
 
+      if (numprocs == 1) return
       call MPP_LAND_LR_COM8(in_out_data,NX,NY,flag)
       call MPP_LAND_UB_COM8(in_out_data,NX,NY,flag)
 
