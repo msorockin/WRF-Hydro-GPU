@@ -50,6 +50,7 @@ end function MUSKING
 ! ------------------------------------------------
 !   FUNCTION Diffusive wave
 ! ------------------------------------------------
+!$omp declare target
 real function DIFFUSION(nod,z1,z20,h1,h2,dx,n, &
      Bw, Cs)
 implicit none
@@ -82,9 +83,14 @@ endif
 !end
 
 if (n.le.0.0.or.Cs.le.0.or.Bw.le.0) then
+#ifdef _OPENMP_GPU
+   DIFFUSION = 0.0
+   return
+#else
    print *, "Error in Diffusion function ->channel coefficients"
    print *, "nod, n, Cs, Bw", nod, n, Cs, Bw
    call hydro_stop("In DIFFUSION() - Error channel coefficients.")
+#endif
 endif
 
 !        Sf = ((z1+h1)-(z2+h2))/dx  !-- compute the friction slope
@@ -676,6 +682,19 @@ END SUBROUTINE SUBMUSKINGCUNGE
 
         integer :: n, kk2, nt, nsteps  ! tmp
 
+        logical :: gpu_ok
+        integer :: kivva_opt
+        real :: h_area, h_hl, h_hu, h_hr, h_hrold, h_fl, h_fr, h_err, h_test
+        integer :: h_iter
+#ifdef _OPENMP_GPU
+        real, allocatable :: qstrmvolrt_l(:), qinflowbase_l(:), lakeinflort_l(:)
+        integer, allocatable :: ch_netrt_l(:), lake_mskrt_l(:)
+        integer(kind=int64), allocatable :: ch_netlnk_l(:)
+#endif
+
+        gpu_ok = (NLAKES == 0) .and. (gwBaseSwCRT /= 3)
+        kivva_opt = nlst(did)%kivva_channel_option
+
 #ifdef MPP_LAND
        if(my_id == io_id) then
 #endif
@@ -907,6 +926,362 @@ END SUBROUTINE SUBMUSKINGCUNGE
 
 !        call check_channel(77,HLINKTMP,1,nlinks)
 !        call MPP_CHANNEL_COM_REAL(Link_location,ixrt,jxrt,ZELEV,NLINKS,99)
+#ifdef _OPENMP_GPU
+      ! GPU path for channel_option=3 when there are no lakes and no
+      ! gwBaseSwCRT=3 coupling. All NLINKS-sized arrays stay resident on
+      ! the device for the whole crnt loop.  At np>1 the host mirrors are
+      ! synchronized only around the MPI halo exchanges.
+      ! Other configurations fall through to the original CPU block below.
+      if (gpu_ok) then
+         allocate(qstrmvolrt_l(NLINKS), qinflowbase_l(NLINKS), lakeinflort_l(NLINKS))
+         allocate(ch_netlnk_l(NLINKS), ch_netrt_l(NLINKS), lake_mskrt_l(NLINKS))
+#ifdef MPP_LAND
+         do iyw = 1,yw_MPP_NLINKS
+            i = nlinks_index(iyw)
+#else
+         do i = 1,NLINKS
+#endif
+            qstrmvolrt_l(i) = QSTRMVOLRT(CHANXI(i),CHANYJ(i))
+            qinflowbase_l(i) = QINFLOWBASE(CHANXI(i),CHANYJ(i))
+            lakeinflort_l(i) = LAKEINFLORT(CHANXI(i),CHANYJ(i))
+            ch_netlnk_l(i) = CH_NETLNK(CHANXI(i),CHANYJ(i))
+            ch_netrt_l(i) = CH_NETRT(CHANXI(i),CHANYJ(i))
+            lake_mskrt_l(i) = LAKE_MSKRT(CHANXI(i),CHANYJ(i))
+         enddo
+
+!$omp target data map(to: to_node, from_node, typel, zelev, chanlen, mannn, bw, chsslp, so, &
+!$omp& node_area, nlinks_index, ch_netlnk_l, ch_netrt_l, lake_mskrt_l, &
+!$omp& qstrmvolrt_l, qinflowbase_l, lakeinflort_l, lakenode) &
+!$omp& map(tofrom: qlink, qlateral, hlink, cvol, hlinktmp, cvoltmp, cd, qsum, qsum8, &
+!$omp& qlakei8, qlakeo, qllaKE8) if(gpu_ok)
+
+         crnt_gpu: DO
+            DT_STEPS = INT(DT/DTCT)
+            !$omp target teams distribute parallel do if(gpu_ok)
+            do i = 1,NLINKS
+               QSUM(i) = 0.0
+               QSUM8(i) = 0.0
+               QLateral(i) = 0.0
+            enddo
+            !$omp target teams distribute parallel do if(gpu_ok)
+            do i = 1,NLAKES
+               QLAKEI8(i) = 0.d0
+               QLLAKE8(i) = 0.d0
+            enddo
+
+            !$omp target teams distribute parallel do private(i) if(gpu_ok)
+#ifdef MPP_LAND
+            do iyw = 1,yw_MPP_NLINKS
+               i = nlinks_index(iyw)
+#else
+            do i = 1,NLINKS
+#endif
+               if(CH_NETRT_L(i) .eq. 0 .and. LAKE_MSKRT_L(i) .lt. 0) then
+                  QLateral(CH_NETLNK_L(i)) = ((QSTRMVOLRT_L(i)+QINFLOWBASE_L(i)) &
+                     /DT_STEPS*node_area(i)/1000/DTCT)
+               elseif(LAKE_MSKRT_L(i) .gt. 0 .and. CH_NETRT_L(i) .le. 0) then
+                  !$omp atomic update
+                  QLLAKE8(LAKE_MSKRT_L(i)) = QLLAKE8(LAKE_MSKRT_L(i)) + &
+                     (LAKEINFLORT_L(i)+QINFLOWBASE_L(i))/DT_STEPS*node_area(i)/1000/DTCT
+               elseif(CH_NETRT_L(i) .gt. 0) then
+                  QLateral(CH_NETLNK_L(i)) = QLAKEO(CH_NETRT_L(i))
+               endif
+            enddo
+
+#ifdef MPP_LAND
+            if (numprocs > 1) then
+               !$omp target update from(QLateral)
+            endif
+            call MPP_CHANNEL_COM_REAL(Link_location,ixrt,jxrt,QLateral,NLINKS,99)
+            if (numprocs > 1) then
+               !$omp target update to(QLateral)
+            endif
+#endif
+
+            !$omp target teams distribute parallel do private(karea,kh,kz,kwp,kslope,kconv,i) if(gpu_ok)
+#ifdef MPP_LAND
+            do iyw = 1,yw_MPP_NLINKS
+               i = nlinks_index(iyw)
+#else
+            do i = 1,NLINKS
+#endif
+               if (TYPEL(i) .eq. 0 .AND. HLINKTMP(FROM_NODE(i)) .gt. RETDEP_CHAN) then
+                  if(from_node(i) .ne. to_node(i) .and. (to_node(i) .gt. 0) .and. (from_node(i) .gt. 0)) then
+                     if (kivva_opt .eq. 1) then
+                        karea = CVOLTMP(i)/max(CHANLEN(i),1.e-8)
+                        kh = HLINKTMP(FROM_NODE(i))
+                        kz = 1.0/max(ChSSlp(i),1.e-8)
+                        kwp = Bw(i) + 2.0*kh*sqrt(1.0 + kz*kz)
+                        kslope = abs(ZELEV(FROM_NODE(i)) - ZELEV(TO_NODE(i))) &
+                                 /max(CHANLEN(i),1.e-8)
+                        kslope = max(kslope,1.e-6)
+                        if ((karea .gt. 1.e-8) .and. (kwp .gt. 1.e-8)) then
+                           kconv = sqrt(kslope)/max(MannN(i),1.e-4) &
+                                   /max(CHANLEN(i),1.e-8) &
+                                   * (karea/kwp)**(2.0/3.0)
+                        else
+                           kconv = 0.0
+                        endif
+                        QLINK(i,1) = CVOLTMP(i)*kconv
+                     else
+                        QLINK(i,1)=DIFFUSION(i,ZELEV(FROM_NODE(i)),ZELEV(TO_NODE(i)), &
+                           HLINKTMP(FROM_NODE(i)),HLINKTMP(TO_NODE(i)), &
+                           CHANLEN(i), MannN(i), Bw(i), ChSSlp(i))
+                     endif
+                  endif
+               else
+                  QLINK(i,1) = 0.
+               endif
+            enddo
+
+#ifdef MPP_LAND
+            if (numprocs > 1) then
+               !$omp target update from(QLINK)
+            endif
+            call MPP_CHANNEL_COM_REAL(Link_location,ixrt,jxrt,QLINK(:,1),NLINKS,99)
+            if (numprocs > 1) then
+               !$omp target update to(QLINK)
+            endif
+#endif
+
+            !$omp target teams distribute parallel do private(i) if(gpu_ok)
+#ifdef MPP_LAND
+            do iyw = 1,yw_MPP_NLINKS
+               i = nlinks_index(iyw)
+#else
+            do i = 1,NLINKS
+#endif
+               if(TYPEL(i) .eq. 0) then
+                  !$omp atomic update
+                  QSUM8(TO_NODE(i)) = QSUM8(TO_NODE(i)) + QLINK(i,1)
+               endif
+            enddo
+
+#ifdef MPP_LAND
+            if (numprocs > 1) then
+               !$omp target update from(QSUM8)
+            endif
+            call MPP_CHANNEL_COM_REAL8(Link_location,ixrt,jxrt,qsum8,NLINKS,0)
+            if (numprocs > 1) then
+               !$omp target update to(QSUM8)
+            endif
+#endif
+
+            !$omp target teams distribute parallel do if(gpu_ok)
+            do i = 1,NLINKS
+               QSUM(i) = real(QSUM8(i),4)
+            enddo
+
+            !$omp target teams distribute parallel do private(i) if(gpu_ok)
+#ifdef MPP_LAND
+            do iyw = 1,yw_MPP_NLINKS
+               i = nlinks_index(iyw)
+#else
+            do i = 1,NLINKS
+#endif
+               !$omp atomic update
+               QSUM(FROM_NODE(i)) = QSUM(FROM_NODE(i)) - QLINK(i,1)
+            enddo
+
+#ifdef MPP_LAND
+            if (numprocs > 1) then
+               !$omp target update from(QSUM)
+            endif
+            call MPP_CHANNEL_COM_REAL(Link_location,ixrt,jxrt,qsum,NLINKS,99)
+            if (numprocs > 1) then
+               !$omp target update to(QSUM)
+            endif
+#endif
+
+            flag = 99
+            !$omp target teams distribute parallel do private(i) reduction(min:flag) if(gpu_ok)
+#ifdef MPP_LAND
+            do iyw = 1,yw_MPP_NLINKS
+               i = nlinks_index(iyw)
+#else
+            do i = 1,NLINKS
+#endif
+               if( TYPEL(i).eq.0 .and. CVOLTMP(i) .ge. 0.001 .and. &
+                   (CVOLTMP(i)-QSUM(i)*DTCT)/CVOLTMP(i) .le. -0.01 ) then
+                  flag = -99
+               endif
+            enddo
+#ifdef MPP_LAND
+            call mpp_same_int1(flag)
+#endif
+
+            if(flag < 0 .and. DTCT > 0.1) then
+               if(DTCT .gt. minDTCT) then
+                  DTCT = max(DTCT/2, minDTCT)
+                  KRT = 0
+                  !$omp target teams distribute parallel do if(gpu_ok)
+                  do i = 1,NLINKS
+                     HLINKTMP(i) = HLINK(i)
+                     CVOLTMP(i) = CVOL(i)
+                  enddo
+                  CYCLE crnt_gpu
+               else
+                  DTCT = 0.1
+                  !$omp target teams distribute parallel do if(gpu_ok)
+                  do i = 1,NLINKS
+                     HLINKTMP(i) = HLINK(i)
+                     CVOLTMP(i) = CVOL(i)
+                  enddo
+               endif
+            endif
+
+            !$omp target teams distribute parallel do private(h_area,h_hl,h_hu,h_hr,h_hrold,h_fl,h_fr,h_err,h_test,h_iter,i) if(gpu_ok)
+#ifdef MPP_LAND
+            do iyw = 1,yw_MPP_NLINKS
+               i = nlinks_index(iyw)
+#else
+            do i = 1,NLINKS
+#endif
+               if(TYPEL(i) .eq. 0) then
+                  CVOLTMP(i) = CVOLTMP(i) + (QSUM(i) + QLateral(i) )* DTCT
+                  if((CVOLTMP(i) .lt. 0) .and. (gwChanCondSw == 0)) then
+                     CVOLTMP(i) = 0
+                  endif
+               elseif(TYPEL(i) .eq. 1) then
+                  if (QSUM(i)+QLateral(i) .lt. 0) then
+                  else
+                     CD(i) = HLINKTMP(i)
+                  endif
+                  CVOLTMP(i) = CVOLTMP(i) + (QSUM(i) + QLateral(i) - &
+                     DIFFUSION(i,ZELEV(i),ZELEV(i)-(So(i)*CHANLEN(i)),HLINKTMP(i), &
+                     CD(i),CHANLEN(i), MannN(i), Bw(i), ChSSlp(i)) ) * DTCT
+               elseif (TYPEL(i) .eq. 2) then
+                  if ((QSUM(i)+QLateral(i) .lt. 0) .and. (gwChanCondSw == 0)) then
+                  else
+                     CD(i) = HLINKTMP(i)
+                  endif
+                  CVOLTMP(i) = CVOLTMP(i) + (QSUM(i) + QLateral(i) - &
+                     DIFFUSION(i,ZELEV(i),ZELEV(i)-(So(i)*CHANLEN(i)),HLINKTMP(i), &
+                     CD(i),CHANLEN(i), MannN(i), Bw(i), ChSSlp(i)) ) * DTCT
+               endif
+
+               if(TYPEL(i) == 0) then
+                  h_area = CVOLTMP(i)/CHANLEN(i)
+                  h_err = 1.0
+                  h_iter = 0
+                  h_hl = 0.00001
+                  h_hu = 30.
+                  if (h_area .lt. 0.00001) then
+                     h_hr = 0.
+                  else
+                     do while ((AREAf(h_area,Bw(i),h_hl,1.0/ChSSlp(i))* &
+                                AREAf(h_area,Bw(i),h_hu,1.0/ChSSlp(i))) .gt. 0.0 .and. h_iter .lt. 100)
+                        if(h_area .lt. 1.) then
+                           h_hl = h_hl/2
+                        else
+                           h_hu = h_hu * 2
+                        endif
+                        h_iter = h_iter + 1
+                     enddo
+                     h_iter = 0
+                     h_hr = 0
+                     h_fl = AREAf(h_area,Bw(i),h_hl,1.0/ChSSlp(i))
+                     do while (h_err .gt. 0.0001 .and. h_iter .lt. 1000)
+                        h_hrold = h_hr
+                        h_hr = (h_hl+h_hu)/2
+                        h_fr = AREAf(h_area,Bw(i),h_hr,1.0/ChSSlp(i))
+                        h_iter = h_iter + 1
+                        if (h_hr .ne. 0) then
+                           h_err = abs((h_hr - h_hrold)/h_hr)
+                        endif
+                        h_test = h_fl * h_fr
+                        if (h_test .lt. 0) then
+                           h_hu = h_hr
+                        elseif (h_test .gt. 0) then
+                           h_hl = h_hr
+                           h_fl = h_fr
+                        else
+                           h_err = 0.0
+                        endif
+                     enddo
+                  endif
+                  HLINKTMP(i) = h_hr
+               else
+                  HLINKTMP(i) = CD(i)
+               endif
+
+               if(TO_NODE(i) .gt. 0) then
+                  if(LAKENODE(TO_NODE(i)) .gt. 0) then
+                     !$omp atomic update
+                     QLAKEI8(LAKENODE(TO_NODE(i))) = QLAKEI8(LAKENODE(TO_NODE(i))) + QLINK(i,1)
+                  endif
+               endif
+            enddo
+
+#ifdef MPP_LAND
+            if (numprocs > 1) then
+               !$omp target update from(CVOLTMP,CD,HLINKTMP)
+            endif
+            call MPP_CHANNEL_COM_REAL(Link_location,ixrt,jxrt,CVOLTMP,NLINKS,99)
+            call MPP_CHANNEL_COM_REAL(Link_location,ixrt,jxrt,CD,NLINKS,99)
+            call MPP_CHANNEL_COM_REAL(Link_location,ixrt,jxrt,HLINKTMP,NLINKS,99)
+            if (numprocs > 1) then
+               !$omp target update to(CVOLTMP,CD,HLINKTMP)
+            endif
+#endif
+
+            !$omp target teams distribute parallel do private(karea,kh,kz,kwp,kslope,kconv,i) if(gpu_ok)
+#ifdef MPP_LAND
+            do iyw = 1,yw_MPP_NLINKS
+               i = nlinks_index(iyw)
+#else
+            do i = 1,NLINKS
+#endif
+               if(TYPEL(i) == 0) then
+                  if (kivva_opt .eq. 1) then
+                     karea = CVOLTMP(i)/max(CHANLEN(i),1.e-8)
+                     kh = HLINKTMP(FROM_NODE(i))
+                     kz = 1.0/max(ChSSlp(i),1.e-8)
+                     kwp = Bw(i) + 2.0*kh*sqrt(1.0 + kz*kz)
+                     kslope = abs(ZELEV(FROM_NODE(i)) - ZELEV(TO_NODE(i))) &
+                              /max(CHANLEN(i),1.e-8)
+                     kslope = max(kslope,1.e-6)
+                     if ((karea .gt. 1.e-8) .and. (kwp .gt. 1.e-8)) then
+                        kconv = sqrt(kslope)/max(MannN(i),1.e-4) &
+                                /max(CHANLEN(i),1.e-8) &
+                                * (karea/kwp)**(2.0/3.0)
+                     else
+                        kconv = 0.0
+                     endif
+                     QLINK(i,1) = CVOLTMP(i)*kconv
+                  else
+                     QLINK(i,1)=DIFFUSION(i,ZELEV(FROM_NODE(i)),ZELEV(TO_NODE(i)), &
+                        HLINKTMP(FROM_NODE(i)),HLINKTMP(TO_NODE(i)), &
+                        CHANLEN(i), MannN(i), Bw(i), ChSSlp(i))
+                  endif
+               endif
+            enddo
+
+#ifdef MPP_LAND
+            if (numprocs > 1) then
+               !$omp target update from(QLINK)
+            endif
+            call MPP_CHANNEL_COM_REAL(Link_location,ixrt,jxrt,QLINK(:,1),NLINKS,99)
+            if (numprocs > 1) then
+               !$omp target update to(QLINK)
+            endif
+#endif
+
+            KRT = KRT + 1
+            if(KRT .eq. DT_STEPS) exit crnt_gpu
+         enddo crnt_gpu
+
+         !$omp target teams distribute parallel do if(gpu_ok)
+         do i = 1,NLINKS
+            HLINK(i) = HLINKTMP(i)
+            CVOL(i) = CVOLTMP(i)
+         enddo
+!$omp end target data
+
+         deallocate(qstrmvolrt_l, qinflowbase_l, lakeinflort_l)
+         deallocate(ch_netlnk_l, ch_netrt_l, lake_mskrt_l)
+      else
+#endif
  crnt:   DO                      !-- loop on the courant condition
           QSUM     = 0.              !-- initialize the total flow out of each cell to zero
           QSUM8     = 0.              !-- initialize the total flow out of each cell to zero
@@ -1299,6 +1674,9 @@ gwOption:   if(gwBaseSwCRT == 3) then
 
            HLINK = HLINKTMP                 !-- update head based on final solution in timestep
            CVOL  = CVOLTMP                  !-- update volume
+#ifdef _OPENMP_GPU
+      endif
+#endif
         else                                !-- no channel option apparently selected
          print *, "FATAL ERROR: no channel option selected"
          call hydro_stop("In drive_CHANNEL() - no channel option selected")
@@ -1321,6 +1699,7 @@ end subroutine drive_CHANNEL
 ! ----------------------------------------------------------------
 
 !-=======================================
+!$omp declare target
      REAL FUNCTION AREAf(AREA,Bw,h,z)
      REAL :: AREA, Bw, z, h
        AREAf = (Bw+z*h)*h-AREA       !-- Flow area
@@ -1469,6 +1848,7 @@ end subroutine drive_CHANNEL
      END FUNCTION CRITICALDEPTH
 
 
+!$omp declare target
      REAL FUNCTION SGNf(val)  !-- function to return the sign of a number
      REAL:: val
 

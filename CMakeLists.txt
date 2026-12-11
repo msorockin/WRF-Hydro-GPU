@@ -75,6 +75,7 @@ set(WRF_HYDRO_NUDGING $ENV{WRF_HYDRO_NUDGING} CACHE STRING "Streamflow nudging 0
 set(OUTPUT_CHAN_CONN $ENV{OUTPUT_CHAN_CONN} CACHE STRING "Output channel connections")
 set(PRECIP_DOUBLE $ENV{PRECIP_DOUBLE} CACHE STRING "Precipitation as double")
 set(WRF_HYDRO_NUOPC $ENV{WRF_HYDRO_NUOPC} CACHE STRING "NUOPC library 0=off 1=on")
+set(WRF_HYDRO_OPENMP_GPU $ENV{WRF_HYDRO_OPENMP_GPU} CACHE STRING "OpenMP target GPU offload 0=off 1=on")
 
 #set default values for env variables
 if (WRF_HYDRO STREQUAL "")
@@ -123,6 +124,10 @@ endif()
 
 if (WRF_HYDRO_NUOPC STREQUAL "")
         set(WRF_HYDRO_NUOPC "0" CACHE STRING "NUOPC library 0=off, 1=on" FORCE)
+endif()
+
+if (WRF_HYDRO_OPENMP_GPU STREQUAL "")
+        set(WRF_HYDRO_OPENMP_GPU "0" CACHE STRING "OpenMP target GPU offload 0=off, 1=on" FORCE)
 endif()
 
 # add preprocessor defines using env variables
@@ -201,6 +206,11 @@ if (WRF_HYDRO_NUOPC STREQUAL "1" )
         add_definitions(-DWRF_HYDRO_NUOPC)
 endif()
 
+if (WRF_HYDRO_OPENMP_GPU STREQUAL "1" )
+        message("-- OpenMP target GPU offload enabled")
+        add_definitions(-D_OPENMP_GPU)
+endif()
+
 option(BUILD_CROCUS "Build Crocus" ON)
 option(WRF_HYDRO_CREATE_EXE_SYMLINK "Create symlink wrfhydro.exe -> wrfhydro" ON)
 message("WRF_HYDRO_CREATE_EXE_SYMLINK = " ${WRF_HYDRO_CREATE_EXE_SYMLINK} )
@@ -225,7 +235,12 @@ elseif (CMAKE_Fortran_COMPILER_ID MATCHES "Intel.*")
         set(CMAKE_Fortran_FLAGS_DEBUG   "-O0 -g -traceback")
 elseif ((CMAKE_Fortran_COMPILER_ID MATCHES "PGI.*") OR (CMAKE_Fortran_COMPILER_ID MATCHES "NVHPC.*"))
         message("-- Using NVHPC / PGI")
-        set(CMAKE_Fortran_FLAGS "-Mpreprocess -Mfree -byteswapio -Kieee ")
+        if (WRF_HYDRO_OPENMP_GPU STREQUAL "1")
+                message("-- NVHPC OpenMP target GPU build: -mp=gpu -gpu=cc86,cuda12.9")
+                set(CMAKE_Fortran_FLAGS "-Mpreprocess -Mfree -byteswapio -Kieee -mp=gpu -gpu=cc86,cuda12.9 -Minfo=mp")
+        else()
+                set(CMAKE_Fortran_FLAGS "-Mpreprocess -Mfree -byteswapio -Kieee ")
+        endif()
         set(CMAKE_Fortran_FLAGS_RELEASE "-O2")
         set(CMAKE_Fortran_FLAGS_DEBUG   "-O0 -g -traceback")
 elseif ((CMAKE_Fortran_COMPILER_ID MATCHES "Cray*"))

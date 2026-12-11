@@ -58,9 +58,15 @@ MODULE MODULE_MPP_LAND
 contains
 
    subroutine LOG_MAP2d()
+#ifdef _OPENMP_GPU
+      use omp_lib
+#endif
       implicit none
       integer :: ndim, ierr
       integer, dimension(0:1) :: dims, coords
+#ifdef _OPENMP_GPU
+      integer :: ndev
+#endif
 
       logical cyclic(0:1), reorder
       data cyclic/.false.,.false./  ! not cyclic
@@ -68,6 +74,13 @@ contains
 
       call MPI_Comm_rank( HYDRO_COMM_WORLD, my_id, ierr )
       call MPI_Comm_size( HYDRO_COMM_WORLD, numprocs, ierr )
+
+#ifdef _OPENMP_GPU
+      ndev = omp_get_num_devices()
+      if (ndev > 0) then
+         call omp_set_default_device(mod(my_id, ndev))
+      endif
+#endif
 
       call getNX_NY(numprocs, left_right_np,up_down_np)
       if(my_id.eq.IO_id) then
@@ -658,7 +671,7 @@ contains
       ! usage: all of the cpu call this subroutine.
       ! the IO node will distribute the data to rest of the node.
       real,intent(in), dimension(:,:) :: in_buff
-      real,intent(out), dimension(:,:), volatile :: out_buff
+      real,intent(out), dimension(:,:) :: out_buff
       real, dimension(:), allocatable :: send_buff
       integer tag, i, ii, jj, pos, status, ierr,size
       integer ibegin,iend,jbegin,jend
@@ -1621,6 +1634,7 @@ contains
       integer i,j, flag
       real Link_V(size), tmp_inout(ix,jy)
 
+      if (numprocs == 1) return
       tmp_inout = -999
 
       if(size .eq. 0) then
@@ -1686,6 +1700,7 @@ contains
       integer i,j, flag
       real*8 ::  Link_V(size), tmp_inout(ix,jy)
 
+      if (numprocs == 1) return
       tmp_inout = -999
 
       if(size .eq. 0) then
