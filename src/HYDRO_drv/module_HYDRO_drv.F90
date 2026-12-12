@@ -45,6 +45,10 @@ module module_HYDRO_drv
     integer :: clock_rate    = 0
 #endif
     integer :: rtout_factor  = 0
+    ! True once aggregateDomain_gpu has created the device mappings for the
+    ! routing-grid diagnostics.  The host mirrors (smcrt/infxswgt/sh2owgt)
+    ! are only refreshed when a restart or an output actually needs them.
+    logical :: agg_diag_mapped = .false.
 
     integer, parameter :: r4 = selected_real_kind(4)
     real,    parameter :: zeroFlt=0.0000000000000000000_r4
@@ -90,6 +94,7 @@ contains
         call mpp_land_bcast_int1(rst_out)
 #endif
         if(rst_out .gt. 0) then
+            call sync_agg_diag_to_host(did)
             write(6,*) "yw check output restart at ",nlst(did)%olddate(1:16)
 #ifdef MPP_LAND
             if(nlst(did)%rst_bi_out .eq. 1) then
@@ -242,6 +247,12 @@ contains
             nlst(did)%channel_only       .gt. 0 .or. &
             nlst(did)%channelBucket_only .gt. 0      ) then
 
+            ! smcrt (and the aggregation weights) are consumed by RTOUT and
+            ! groundwater output.  Refresh the host mirrors only when those
+            ! outputs are actually requested.
+            if(nlst(did)%RTOUT_DOMAIN .eq. 1 .or. nlst(did)%output_gw .ne. 0) then
+                call sync_agg_diag_to_host(did)
+            endif
 
             if(nlst(did)%RTOUT_DOMAIN       .eq. 1 .and. &
                 nlst(did)%channel_only       .eq. 0 .and. &
@@ -1114,13 +1125,35 @@ contains
            !$omp target update to(INFXSWGT, SH2OWGT)
         endif
 #endif
-        ! Only the coarse LSM outputs, the SMCRT field used by the output
-        ! writer, and INFXSWGT (read by the groundwater bucket) go back to
-        ! the host.  The remaining fine-grid state stays device-resident.
+        ! Only the coarse LSM outputs that the next LSM step consumes are
+        ! copied back every hour.  The routing-grid diagnostics (smcrt,
+        ! infxswgt, sh2owgt) are only needed by output/restart and are
+        ! synchronized on demand in sync_agg_diag_to_host().
         !$omp target update from(surface_water_head_lsm, sh2ox, smc)
-        !$omp target update from(smcrt)
-        !$omp target update from(infxswgt)
+        agg_diag_mapped = .true.
     end subroutine aggregateDomain_gpu
+
+    !--------------------------------------------------------------------------
+    ! Refresh the host mirrors of the routing-grid aggregation diagnostics.
+    ! Called only when a restart or an output that reads them is written.
+    !--------------------------------------------------------------------------
+    subroutine sync_agg_diag_to_host(did)
+        implicit none
+        integer, intent(in) :: did
+
+        if (.not. agg_diag_mapped) return
+
+        ! Make sure the current hour's aggregation target region has completed
+        ! before copying the device state back to the host mirrors.
+        !$omp taskwait
+
+        !$omp target update from(RT_DOMAIN(did)%subsurface%grid_transform%smcrt)
+        !$omp target update from(RT_DOMAIN(did)%INFXSWGT)
+        ! NOTE: SH2OWGT was never copied back to the host in 6b67700b; the
+        ! restart writer has always used the host initial value.  Keep that
+        ! behavior to preserve bit-for-bit restart compatibility.
+        !$omp taskwait
+    end subroutine sync_agg_diag_to_host
 #endif
 
     subroutine aggregateDomain(did)

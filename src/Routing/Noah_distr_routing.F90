@@ -1394,20 +1394,39 @@ subroutine disaggregateDomain_gpu(IX, JX, NSOIL, IXRT, JXRT, AGGFACTRT, &
       enddo
    enddo
 
+   ! Threads run over the fine grid (ixxrt fastest), so every global
+   ! read/write is coalesced.  Each fine cell depends only on its own
+   ! fine-grid fields and on scalars of the parent coarse cell; there is
+   ! no cross-cell reduction, so inverting the loops is exact.
    !$omp target teams distribute parallel do collapse(2) &
-   !$omp& private(aggfacyrt,aggfacxrt,ixxrt,jyyrt,krt,kf,lsmvol,smcexcs,watholdcap,smscalefact)
-   do j=1,JX
-      do i=1,IX
-         lsmvol = INFXSRT(i,j) * area_lsm(i,j)
-         do aggfacyrt=AGGFACTRT-1,0,-1
-            do aggfacxrt=AGGFACTRT-1,0,-1
-               ixxrt = i*AGGFACTRT - aggfacxrt
-               jyyrt = j*AGGFACTRT - aggfacyrt
+   !$omp& private(i,j,ii,jj,ixxrt,jyyrt,krt,kf,lsmvol,smcexcs,watholdcap,smscalefact)
+   do jyyrt=1,JXRT
+      do ixxrt=1,IXRT
 #ifdef MPP_LAND
-               if(left_id.ge.0) ixxrt = ixxrt+1
-               if(down_id.ge.0) jyyrt = jyyrt+1
+         if (left_id.ge.0) then
+            if (ixxrt .lt. 2 .or. ixxrt .gt. IX*AGGFACTRT+1) cycle
+            ii = ixxrt - 1
+         else
+            if (ixxrt .lt. 1 .or. ixxrt .gt. IX*AGGFACTRT) cycle
+            ii = ixxrt
+         endif
+         if (down_id.ge.0) then
+            if (jyyrt .lt. 2 .or. jyyrt .gt. JX*AGGFACTRT+1) cycle
+            jj = jyyrt - 1
+         else
+            if (jyyrt .lt. 1 .or. jyyrt .gt. JX*AGGFACTRT) cycle
+            jj = jyyrt
+         endif
+#else
+         if (ixxrt .lt. 1 .or. ixxrt .gt. IX*AGGFACTRT) cycle
+         if (jyyrt .lt. 1 .or. jyyrt .gt. JX*AGGFACTRT) cycle
+         ii = ixxrt
+         jj = jyyrt
 #endif
-               INFXSUBRT(ixxrt,jyyrt) = lsmvol * INFXSWGT(ixxrt,jyyrt) / dist(ixxrt,jyyrt,9)
+         i = (ii + AGGFACTRT - 1)/AGGFACTRT
+         j = (jj + AGGFACTRT - 1)/AGGFACTRT
+         lsmvol = INFXSRT(i,j) * area_lsm(i,j)
+         INFXSUBRT(ixxrt,jyyrt) = lsmvol * INFXSWGT(ixxrt,jyyrt) / dist(ixxrt,jyyrt,9)
                do krt=1,NSOIL
                   if (SICE(i,j,krt) .gt. 0.) then
                      SMCMAXRT(ixxrt,jyyrt,krt) = SMCMAX1(i,j) - SICE(i,j,krt)
@@ -1461,8 +1480,6 @@ subroutine disaggregateDomain_gpu(IX, JX, NSOIL, IXRT, JXRT, AGGFACTRT, &
                if (VEGTYP(i,j) .eq. iswater .and. CH_NETRT(ixxrt,jyyrt) .le. 0) &
                   LAKE_MSKRT(ixxrt,jyyrt) = -9999
                soiltypRT(ixxrt,jyyrt) = soiltyp(i,j)
-            enddo
-         enddo
       enddo
    enddo
 
