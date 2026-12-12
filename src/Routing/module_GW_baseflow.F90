@@ -9,9 +9,63 @@ module module_GW_baseflow
    use iso_fortran_env, only: int64
    implicit none
 
+   ! Cached inverse map from the LSM-grid basin mask (gwsubbasmsk) to the
+   ! 1..numbasns index used by simp_gw_buck.  Building it once removes the
+   ! O(N_cell * N_basin) search that used to run every model hour.
+   integer, allocatable, dimension(:,:) :: gw_basin_idx
+   logical :: gw_basin_idx_ready = .false.
+   integer :: gw_basin_idx_ix = -1
+   integer :: gw_basin_idx_jx = -1
+
 !#include "rt_include.inc"
 !yw #include "namelist.inc"
 contains
+
+!------------------------------------------------------------------------------
+! Build gw_basin_idx(ix,jx): index of the first bas with
+! gwsubbasmsk(i,j) == basnsInd(bas), or 0 when there is no match.
+! If basnsInd contains duplicates, the original nested loop is kept as a
+! fallback so the semantics (a cell may feed several basins) are preserved.
+!------------------------------------------------------------------------------
+   subroutine build_gw_basin_idx(ix,jx,numbasns,basnsInd,gwsubbasmsk)
+   implicit none
+   integer, intent(in) :: ix,jx,numbasns
+   integer(kind=int64), intent(in) :: basnsInd(numbasns)
+   integer, intent(in) :: gwsubbasmsk(ix,jx)
+   integer :: i,j,bas
+   logical :: duplicate
+
+   if (allocated(gw_basin_idx)) deallocate(gw_basin_idx)
+   allocate(gw_basin_idx(ix,jx))
+   gw_basin_idx = 0
+   duplicate = .false.
+
+   do bas=1,numbasns
+      do j=1,jx
+         do i=1,ix
+            if (gwsubbasmsk(i,j) .eq. basnsInd(bas)) then
+               if (gw_basin_idx(i,j) .eq. 0) then
+                  gw_basin_idx(i,j) = bas
+               else
+                  duplicate = .true.
+               end if
+            end if
+         end do
+      end do
+   end do
+
+   if (duplicate) then
+      ! Preserve exact original semantics when basnsInd is not injective.
+      deallocate(gw_basin_idx)
+      gw_basin_idx_ready = .false.
+      gw_basin_idx_ix = -1
+      gw_basin_idx_jx = -1
+   else
+      gw_basin_idx_ready = .true.
+      gw_basin_idx_ix = ix
+      gw_basin_idx_jx = jx
+   end if
+   end subroutine build_gw_basin_idx
 
 !------------------------------------------------------------------------------
 !DJG   Simple GW Bucket Model
@@ -317,30 +371,59 @@ contains
 
 
 !!!Calculate aggregated percolation from deep runoff into GW basins...
-   do i=1,ix
-     do j=1,jx
+   ! Build the cell -> basin index once.  For the usual (injective) basnsInd
+   ! this reduces the per-hour work from O(N_cell*N_basin) to O(N_cell).
+   if (.not. gw_basin_idx_ready .or. gw_basin_idx_ix .ne. ix .or. &
+       gw_basin_idx_jx .ne. jx) then
+      call build_gw_basin_idx(ix,jx,numbasns,basnsInd,gwsubbasmsk)
+   end if
+
+   if (gw_basin_idx_ready) then
+      do i=1,ix
+        do j=1,jx
 
 !!DJG 4/15/2015...reset runoff2x, runoff1x, values to 0 where extreme values exist...(<0 or
 !> 1000)
-       if((runoff2x(i,j).lt.0.).OR.(runoff2x(i,j).gt.1000.)) then
-         runoff2x(i,j)=0.
-       end if
-       if((runoff1x(i,j).lt.0.).OR.(runoff1x(i,j).gt.1000.)) then
-         runoff1x(i,j)=0.
-       end if
+          if((runoff2x(i,j).lt.0.).OR.(runoff2x(i,j).gt.1000.)) then
+            runoff2x(i,j)=0.
+          end if
+          if((runoff1x(i,j).lt.0.).OR.(runoff1x(i,j).gt.1000.)) then
+            runoff1x(i,j)=0.
+          end if
 
-       do bas=1,numbasns
-         if(gwsubbasmsk(i,j).eq.basnsInd(bas) ) then
-           !ADCHANGE: Separate surface input from subsurface
-           if(OVRTSWCRT.eq.0) then
-             sum_perc8_surf(bas) = sum_perc8_surf(bas)+runoff1x(i,j)
-           end if
-           sum_perc8(bas) = sum_perc8(bas)+runoff2x(i,j)  !Add only drainage to bucket...runoff2x in (mm)
-           ct_bas8(bas) = ct_bas8(bas) + 1
-         end if
-       end do
-     end do
-   end do
+          bas = gw_basin_idx(i,j)
+          if (bas .gt. 0) then
+            !ADCHANGE: Separate surface input from subsurface
+            if(OVRTSWCRT.eq.0) then
+              sum_perc8_surf(bas) = sum_perc8_surf(bas)+runoff1x(i,j)
+            end if
+            sum_perc8(bas) = sum_perc8(bas)+runoff2x(i,j)  !Add only drainage to bucket...runoff2x in (mm)
+            ct_bas8(bas) = ct_bas8(bas) + 1
+          end if
+        end do
+      end do
+   else
+      ! Fallback for a non-injective basnsInd: exact original search.
+      do i=1,ix
+        do j=1,jx
+          if((runoff2x(i,j).lt.0.).OR.(runoff2x(i,j).gt.1000.)) then
+            runoff2x(i,j)=0.
+          end if
+          if((runoff1x(i,j).lt.0.).OR.(runoff1x(i,j).gt.1000.)) then
+            runoff1x(i,j)=0.
+          end if
+          do bas=1,numbasns
+            if(gwsubbasmsk(i,j).eq.basnsInd(bas) ) then
+              if(OVRTSWCRT.eq.0) then
+                sum_perc8_surf(bas) = sum_perc8_surf(bas)+runoff1x(i,j)
+              end if
+              sum_perc8(bas) = sum_perc8(bas)+runoff2x(i,j)
+              ct_bas8(bas) = ct_bas8(bas) + 1
+            end if
+          end do
+        end do
+      end do
+   end if
 
 #ifdef MPP_LAND
     call gw_sum_real(sum_perc8,numbasns,gnumbasns,basnsInd)
