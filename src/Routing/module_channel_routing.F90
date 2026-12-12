@@ -688,6 +688,7 @@ END SUBROUTINE SUBMUSKINGCUNGE
         integer :: h_iter
 #ifdef _OPENMP_GPU
         real, allocatable :: qstrmvolrt_l(:), qinflowbase_l(:), lakeinflort_l(:)
+        real, allocatable :: qlink1_l(:)
         integer, allocatable :: ch_netrt_l(:), lake_mskrt_l(:)
         integer(kind=int64), allocatable :: ch_netlnk_l(:)
         real, allocatable :: qlakei8_l(:), qlakeo_l(:)
@@ -942,6 +943,7 @@ END SUBROUTINE SUBMUSKINGCUNGE
       ! Other configurations fall through to the original CPU block below.
       if (gpu_ok) then
          allocate(qstrmvolrt_l(NLINKS), qinflowbase_l(NLINKS), lakeinflort_l(NLINKS))
+         allocate(qlink1_l(NLINKS))
          allocate(ch_netlnk_l(NLINKS), ch_netrt_l(NLINKS), lake_mskrt_l(NLINKS))
          allocate(qlakei8_l(1), qlakeo_l(1), qllake8_l(1))
          qlakei8_l = 0.d0
@@ -959,26 +961,30 @@ END SUBROUTINE SUBMUSKINGCUNGE
             ch_netlnk_l(i) = CH_NETLNK(CHANXI(i),CHANYJ(i))
             ch_netrt_l(i) = CH_NETRT(CHANXI(i),CHANYJ(i))
             lake_mskrt_l(i) = LAKE_MSKRT(CHANXI(i),CHANYJ(i))
+            qlink1_l(i) = QLINK(i,1)
          enddo
 
 !$omp target data map(to: to_node, from_node, typel, zelev, chanlen, mannn, bw, chsslp, so, &
 !$omp& node_area, nlinks_index, ch_netlnk_l, ch_netrt_l, lake_mskrt_l, &
 !$omp& qstrmvolrt_l, qinflowbase_l, lakeinflort_l, lakenode) &
-!$omp& map(tofrom: qlink, qlateral, hlink, cvol, hlinktmp, cvoltmp, cd, qsum, qsum8, &
+!$omp& map(tofrom: qlink1_l, qlateral, hlink, cvol, hlinktmp, cvoltmp, cd, qsum, qsum8, &
 !$omp& qlakei8_l, qlakeo_l, qllake8_l) if(gpu_ok)
 
          crnt_gpu: DO
             DT_STEPS = INT(DT/DTCT)
+            ! One reset kernel instead of two: QSUM/QSUM8/QLateral and the
+            ! lake accumulators have no cross-dependency.
             !$omp target teams distribute parallel do if(gpu_ok)
-            do i = 1,NLINKS
-               QSUM(i) = 0.0
-               QSUM8(i) = 0.0
-               QLateral(i) = 0.0
-            enddo
-            !$omp target teams distribute parallel do if(gpu_ok)
-            do i = 1,NLAKES
-               qlakei8_l(i) = 0.d0
-               qllake8_l(i) = 0.d0
+            do i = 1,max(NLINKS,NLAKES)
+               if (i .le. NLINKS) then
+                  QSUM(i) = 0.0
+                  QSUM8(i) = 0.0
+                  QLateral(i) = 0.0
+               endif
+               if (i .le. NLAKES) then
+                  qlakei8_l(i) = 0.d0
+                  qllake8_l(i) = 0.d0
+               endif
             enddo
 
             !$omp target teams distribute parallel do private(i) if(gpu_ok)
@@ -1034,25 +1040,25 @@ END SUBROUTINE SUBMUSKINGCUNGE
                         else
                            kconv = 0.0
                         endif
-                        QLINK(i,1) = CVOLTMP(i)*kconv
+                        qlink1_l(i) = CVOLTMP(i)*kconv
                      else
-                        QLINK(i,1)=DIFFUSION(i,ZELEV(FROM_NODE(i)),ZELEV(TO_NODE(i)), &
+                        qlink1_l(i)=DIFFUSION(i,ZELEV(FROM_NODE(i)),ZELEV(TO_NODE(i)), &
                            HLINKTMP(FROM_NODE(i)),HLINKTMP(TO_NODE(i)), &
                            CHANLEN(i), MannN(i), Bw(i), ChSSlp(i))
                      endif
                   endif
                else
-                  QLINK(i,1) = 0.
+                  qlink1_l(i) = 0.
                endif
             enddo
 
 #ifdef MPP_LAND
             if (numprocs > 1) then
-               !$omp target update from(QLINK)
+               !$omp target update from(qlink1_l)
             endif
-            call MPP_CHANNEL_COM_REAL(Link_location,ixrt,jxrt,QLINK(:,1),NLINKS,99)
+            call MPP_CHANNEL_COM_REAL(Link_location,ixrt,jxrt,qlink1_l,NLINKS,99)
             if (numprocs > 1) then
-               !$omp target update to(QLINK)
+               !$omp target update to(qlink1_l)
             endif
 #endif
 
@@ -1065,7 +1071,7 @@ END SUBROUTINE SUBMUSKINGCUNGE
 #endif
                if(TYPEL(i) .eq. 0) then
                   !$omp atomic update
-                  QSUM8(TO_NODE(i)) = QSUM8(TO_NODE(i)) + QLINK(i,1)
+                  QSUM8(TO_NODE(i)) = QSUM8(TO_NODE(i)) + qlink1_l(i)
                endif
             enddo
 
@@ -1092,7 +1098,7 @@ END SUBROUTINE SUBMUSKINGCUNGE
             do i = 1,NLINKS
 #endif
                !$omp atomic update
-               QSUM(FROM_NODE(i)) = QSUM(FROM_NODE(i)) - QLINK(i,1)
+               QSUM(FROM_NODE(i)) = QSUM(FROM_NODE(i)) - qlink1_l(i)
             enddo
 
 #ifdef MPP_LAND
@@ -1220,7 +1226,7 @@ END SUBROUTINE SUBMUSKINGCUNGE
                if(TO_NODE(i) .gt. 0) then
                   if(LAKENODE(TO_NODE(i)) .gt. 0) then
                      !$omp atomic update
-                     qlakei8_l(LAKENODE(TO_NODE(i))) = qlakei8_l(LAKENODE(TO_NODE(i))) + QLINK(i,1)
+                     qlakei8_l(LAKENODE(TO_NODE(i))) = qlakei8_l(LAKENODE(TO_NODE(i))) + qlink1_l(i)
                   endif
                endif
             enddo
@@ -1260,9 +1266,9 @@ END SUBROUTINE SUBMUSKINGCUNGE
                      else
                         kconv = 0.0
                      endif
-                     QLINK(i,1) = CVOLTMP(i)*kconv
+                     qlink1_l(i) = CVOLTMP(i)*kconv
                   else
-                     QLINK(i,1)=DIFFUSION(i,ZELEV(FROM_NODE(i)),ZELEV(TO_NODE(i)), &
+                     qlink1_l(i)=DIFFUSION(i,ZELEV(FROM_NODE(i)),ZELEV(TO_NODE(i)), &
                         HLINKTMP(FROM_NODE(i)),HLINKTMP(TO_NODE(i)), &
                         CHANLEN(i), MannN(i), Bw(i), ChSSlp(i))
                   endif
@@ -1271,11 +1277,11 @@ END SUBROUTINE SUBMUSKINGCUNGE
 
 #ifdef MPP_LAND
             if (numprocs > 1) then
-               !$omp target update from(QLINK)
+               !$omp target update from(qlink1_l)
             endif
-            call MPP_CHANNEL_COM_REAL(Link_location,ixrt,jxrt,QLINK(:,1),NLINKS,99)
+            call MPP_CHANNEL_COM_REAL(Link_location,ixrt,jxrt,qlink1_l,NLINKS,99)
             if (numprocs > 1) then
-               !$omp target update to(QLINK)
+               !$omp target update to(qlink1_l)
             endif
 #endif
 
@@ -1290,8 +1296,10 @@ END SUBROUTINE SUBMUSKINGCUNGE
          enddo
 !$omp end target data
 
+         QLINK(:,1) = qlink1_l
          deallocate(qstrmvolrt_l, qinflowbase_l, lakeinflort_l)
          deallocate(ch_netlnk_l, ch_netrt_l, lake_mskrt_l)
+         deallocate(qlink1_l)
       else
 #endif
  crnt:   DO                      !-- loop on the courant condition
