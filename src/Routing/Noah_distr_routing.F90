@@ -1372,6 +1372,10 @@ subroutine disaggregateDomain_gpu(IX, JX, NSOIL, IXRT, JXRT, AGGFACTRT, &
    real, dimension(IXRT,JXRT), intent(out) :: LKSATRT,NEXPRT
    integer :: i,j,ii,jj,krt,kf,aggfacyrt,aggfacxrt,ixxrt,jyyrt
    real :: lsmvol,smcexcs,watholdcap,smscalefact
+   logical, save :: offload_checked = .false.
+   logical, save :: offload_disabled = .false.
+   character(len=64) :: envval
+   integer :: ilen, istat, k
 
    if (.not. rg_disagg_mapped) then
       !$omp target enter data map(to: area_lsm, SMCMAX1, SMCREF1, SMCWLT1, &
@@ -1394,6 +1398,92 @@ subroutine disaggregateDomain_gpu(IX, JX, NSOIL, IXRT, JXRT, AGGFACTRT, &
       enddo
    enddo
 
+   if (.not. offload_checked) then
+      offload_disabled = .false.
+      envval = ''
+      call get_environment_variable('OMP_TARGET_OFFLOAD', envval, length=ilen, status=istat)
+      if (istat .eq. 0) then
+         do k=1,len_trim(envval)
+            if (envval(k:k) .ge. 'A' .and. envval(k:k) .le. 'Z') &
+               envval(k:k) = char(iachar(envval(k:k)) + 32)
+         enddo
+         offload_disabled = (trim(envval) .eq. 'disabled')
+      endif
+      offload_checked = .true.
+   endif
+
+   if (offload_disabled) then
+      ! Original coarse-grid host loop, kept for OMP_TARGET_OFFLOAD=DISABLED.
+      do j=1,JX
+         do i=1,IX
+            lsmvol = INFXSRT(i,j) * area_lsm(i,j)
+            do aggfacyrt=AGGFACTRT-1,0,-1
+               do aggfacxrt=AGGFACTRT-1,0,-1
+                  ixxrt = i*AGGFACTRT - aggfacxrt
+                  jyyrt = j*AGGFACTRT - aggfacyrt
+#ifdef MPP_LAND
+                  if(left_id.ge.0) ixxrt = ixxrt+1
+                  if(down_id.ge.0) jyyrt = jyyrt+1
+#endif
+                  INFXSUBRT(ixxrt,jyyrt) = lsmvol * INFXSWGT(ixxrt,jyyrt) / dist(ixxrt,jyyrt,9)
+                  do krt=1,NSOIL
+                     if (SICE(i,j,krt) .gt. 0.) then
+                        SMCMAXRT(ixxrt,jyyrt,krt) = SMCMAX1(i,j) - SICE(i,j,krt)
+                        SMCREFRT(ixxrt,jyyrt,krt) = SMCREF1(i,j) - SICE(i,j,krt)
+                        watholdcap = SMCMAX1(i,j) - SMCWLT1(i,j)
+                        if (SICE(i,j,krt) .le. watholdcap) then
+                           SMCWLTRT(ixxrt,jyyrt,krt) = SMCWLT1(i,j)
+                        else
+                           if (SICE(i,j,krt) .lt. SMCMAX1(i,j)) &
+                              SMCWLTRT(ixxrt,jyyrt,krt) = SMCWLT1(i,j) - (SICE(i,j,krt) - watholdcap)
+                           if (SICE(i,j,krt) .ge. SMCMAX1(i,j)) &
+                              SMCWLTRT(ixxrt,jyyrt,krt) = 0.
+                        endif
+                     else
+                        SMCMAXRT(ixxrt,jyyrt,krt) = SMCMAX1(i,j)
+                        SMCREFRT(ixxrt,jyyrt,krt) = SMCREF1(i,j)
+                        SMCWLTRT(ixxrt,jyyrt,krt) = SMCWLT1(i,j)
+                     endif
+                     if (SMCMAXRT(ixxrt,jyyrt,krt) .gt. 0.) then
+                        SMCRT(ixxrt,jyyrt,krt) = SH2OX(i,j,krt) * SH2OWGT(ixxrt,jyyrt,krt)
+                     else
+                        SMCRT(ixxrt,jyyrt,krt) = 0.001
+                        SMCMAXRT(ixxrt,jyyrt,krt) = 0.001
+                     endif
+                     if (SMCRT(ixxrt,jyyrt,krt) .gt. SMCMAXRT(ixxrt,jyyrt,krt)) then
+                        smcexcs = (SMCRT(ixxrt,jyyrt,krt) - SMCMAXRT(ixxrt,jyyrt,krt)) * SLDPTH(krt)*1000.
+                        SMCRT(ixxrt,jyyrt,krt) = SMCMAXRT(ixxrt,jyyrt,krt)
+                        do kf=krt-1,1,-1
+                           if (smcexcs .gt. 0.) then
+                              SMCRT(ixxrt,jyyrt,kf) = SMCRT(ixxrt,jyyrt,kf) + smcexcs/(SLDPTH(kf)*1000.)
+                              if (SMCRT(ixxrt,jyyrt,kf) .gt. SMCMAXRT(ixxrt,jyyrt,kf)) then
+                                 smcexcs = (SMCRT(ixxrt,jyyrt,kf) - SMCMAXRT(ixxrt,jyyrt,kf))*SLDPTH(kf)*1000.
+                                 SMCRT(ixxrt,jyyrt,kf) = SMCMAXRT(ixxrt,jyyrt,kf)
+                              else
+                                 smcexcs = 0.
+                              endif
+                           endif
+                        enddo
+                        if (smcexcs .gt. 0.) then
+                           INFXSUBRT(ixxrt,jyyrt) = INFXSUBRT(ixxrt,jyyrt) + smcexcs
+                           smcexcs = 0.
+                        endif
+                     endif
+                  enddo
+                  smscalefact = (SMCRT(ixxrt,jyyrt,NSOIL) - SMCREFRT(ixxrt,jyyrt,NSOIL)) / &
+                                (SMCMAXRT(ixxrt,jyyrt,NSOIL) - SMCREFRT(ixxrt,jyyrt,NSOIL))
+                  smscalefact = max(0., smscalefact)
+                  smscalefact = min(1., smscalefact)
+                  LKSATRT(ixxrt,jyyrt) = LKSAT(i,j) * LKSATFAC(ixxrt,jyyrt) * smscalefact
+                  NEXPRT(ixxrt,jyyrt) = NEXP(i,j)
+                  if (VEGTYP(i,j) .eq. iswater .and. CH_NETRT(ixxrt,jyyrt) .le. 0) &
+                     LAKE_MSKRT(ixxrt,jyyrt) = -9999
+                  soiltypRT(ixxrt,jyyrt) = soiltyp(i,j)
+               enddo
+            enddo
+         enddo
+      enddo
+   else
    ! Threads run over the fine grid (ixxrt fastest), so every global
    ! read/write is coalesced.  Each fine cell depends only on its own
    ! fine-grid fields and on scalars of the parent coarse cell; there is
@@ -1482,6 +1572,8 @@ subroutine disaggregateDomain_gpu(IX, JX, NSOIL, IXRT, JXRT, AGGFACTRT, &
                soiltypRT(ixxrt,jyyrt) = soiltyp(i,j)
       enddo
    enddo
+
+   endif
 
    !$omp target teams distribute parallel do collapse(2)
    do j=1,JXRT
