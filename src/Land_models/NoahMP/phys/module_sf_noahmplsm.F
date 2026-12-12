@@ -7554,10 +7554,17 @@ ENDIF   ! CROPTYPE == 0
     REAL                                    :: STOT
     REAL                                    :: EPORE
     REAL                                    :: WATMIN  !minimum water content (m/m)
+! Phase 4d: nvfortran 25.9 also overlaps SICE with RHSTTIN/CIIN inside
+! SSTEP.  Keep a scalar copy for EPORE and the final SMC update (NSOIL=4).
+    REAL                                    :: SICE1,SICE2,SICE3,SICE4
 
 ! ----------------------------------------------------------------------
     WPLUS = 0.0
     WMINUS = 0.0
+    SICE1 = SICE(1)
+    SICE2 = SICE(2)
+    SICE3 = SICE(3)
+    SICE4 = SICE(4)
 
     DO K = 1,NSOIL
        RHSTT (K) =   RHSTT(K) * DT
@@ -7608,26 +7615,44 @@ ENDIF   ! CROPTYPE == 0
   ENDIF
 
     DO K = NSOIL,2,-1
-      EPORE        = MAX ( 1.E-4 , ( parameters%SMCMAX(K) - SICE(K) ) )
+      SELECT CASE(K)
+      CASE(1); EPORE = MAX ( 1.E-4 , ( parameters%SMCMAX(1) - SICE1 ) )
+      CASE(2); EPORE = MAX ( 1.E-4 , ( parameters%SMCMAX(2) - SICE2 ) )
+      CASE(3); EPORE = MAX ( 1.E-4 , ( parameters%SMCMAX(3) - SICE3 ) )
+      CASE(4); EPORE = MAX ( 1.E-4 , ( parameters%SMCMAX(4) - SICE4 ) )
+      CASE DEFAULT; EPORE = 1.E-4
+      END SELECT
       WPLUS        = MAX((SH2O(K)-EPORE), 0.0) * DZSNSO(K)
       SH2O(K)      = MIN(EPORE,SH2O(K))
       SH2O(K-1)    = SH2O(K-1) + WPLUS/DZSNSO(K-1)
     END DO
 
-    EPORE        = MAX ( 1.E-4 , ( parameters%SMCMAX(1) - SICE(1) ) )
+    EPORE        = MAX ( 1.E-4 , ( parameters%SMCMAX(1) - SICE1 ) )
     WPLUS        = MAX((SH2O(1)-EPORE), 0.0) * DZSNSO(1)
     SH2O(1)      = MIN(EPORE,SH2O(1))
 
    IF(WPLUS > 0.0) THEN
     SH2O(2)      = SH2O(2) + WPLUS/DZSNSO(2)
     DO K = 2,NSOIL-1
-      EPORE        = MAX ( 1.E-4 , ( parameters%SMCMAX(K) - SICE(K) ) )
+      SELECT CASE(K)
+      CASE(1); EPORE = MAX ( 1.E-4 , ( parameters%SMCMAX(1) - SICE1 ) )
+      CASE(2); EPORE = MAX ( 1.E-4 , ( parameters%SMCMAX(2) - SICE2 ) )
+      CASE(3); EPORE = MAX ( 1.E-4 , ( parameters%SMCMAX(3) - SICE3 ) )
+      CASE(4); EPORE = MAX ( 1.E-4 , ( parameters%SMCMAX(4) - SICE4 ) )
+      CASE DEFAULT; EPORE = 1.E-4
+      END SELECT
       WPLUS        = MAX((SH2O(K)-EPORE), 0.0) * DZSNSO(K)
       SH2O(K)      = MIN(EPORE,SH2O(K))
       SH2O(K+1)    = SH2O(K+1) + WPLUS/DZSNSO(K+1)
     END DO
 
-    EPORE        = MAX ( 1.E-4 , ( parameters%SMCMAX(NSOIL) - SICE(NSOIL) ) )
+    SELECT CASE(NSOIL)
+    CASE(1); EPORE = MAX ( 1.E-4 , ( parameters%SMCMAX(1) - SICE1 ) )
+    CASE(2); EPORE = MAX ( 1.E-4 , ( parameters%SMCMAX(2) - SICE2 ) )
+    CASE(3); EPORE = MAX ( 1.E-4 , ( parameters%SMCMAX(3) - SICE3 ) )
+    CASE(4); EPORE = MAX ( 1.E-4 , ( parameters%SMCMAX(4) - SICE4 ) )
+    CASE DEFAULT; EPORE = 1.E-4
+    END SELECT
     WPLUS        = MAX((SH2O(NSOIL)-EPORE), 0.0) * DZSNSO(NSOIL)
     SH2O(NSOIL)  = MIN(EPORE,SH2O(NSOIL))
    END IF
@@ -7659,7 +7684,10 @@ ENDIF   ! CROPTYPE == 0
 #endif
    END IF
 
-   SMC = SH2O + SICE
+   SMC(1) = SH2O(1) + SICE1
+   SMC(2) = SH2O(2) + SICE2
+   SMC(3) = SH2O(3) + SICE3
+   SMC(4) = SH2O(4) + SICE4
 
   END SUBROUTINE SSTEP
 
