@@ -26,6 +26,11 @@ MODULE module_sf_noahmpdrv
   END INTERFACE
 
   LOGICAL, SAVE :: noahmp_gpu_heap_set = .FALSE.
+  ! Static Noah-MP parameters (soil/vegetation tables, terrain invariants)
+  ! are mapped to the device once.  They are not modified by the column
+  ! kernel nor by the host between calls, so the implicit maps in every
+  ! hourly target region become no-ops.
+  LOGICAL, SAVE :: noahmp_static_mapped = .FALSE.
 #endif
 
 CONTAINS
@@ -716,6 +721,18 @@ CONTAINS
        noahmp_gpu_heap_set = .TRUE.
     ENDIF
 #endif
+
+    IF (gpu_ok .AND. .NOT. noahmp_static_mapped) THEN
+       !$omp target enter data map(to: DZ8W, DZS, ZSOIL, IVGTYP, ISLTYP, &
+       !$omp& TMN, XLAND, XICE, XLATIN, VEGMAX, &
+       !$omp& BEXP_3D, SMCDRY_3D, SMCWLT_3D, SMCREF_3D, SMCMAX_3D, &
+       !$omp& DKSAT_3D, DWSAT_3D, PSISAT_3D, QUARTZ_3D, &
+       !$omp& REFDK_2D, REFKDT_2D, SLOPE_2D, CWPVT_2D, VCMX25_2D, &
+       !$omp& MP_2D, HVT_2D, MFSNO_2D, RSURFEXP_2D, AXAJ_2D, BXAJ_2D, &
+       !$omp& XXAJ_2D, IMPERV_2D, SSI_2D, SNOWRETFAC_2D, TAU0_2D, &
+       !$omp& RSURFSNOW_2D, SCAMAX_2D)
+       noahmp_static_mapped = .TRUE.
+    ENDIF
 
     IF (gpu_ok) THEN
 !$omp target teams distribute parallel do collapse(2)
