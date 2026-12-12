@@ -6908,7 +6908,7 @@ ENDIF   ! CROPTYPE == 0
   REAL, DIMENSION(1:NSOIL),    INTENT(IN) :: ZSOIL  !depth of soil layer-bottom [m]
   REAL, DIMENSION(1:NSOIL),    INTENT(IN) :: ETRANI !evapotranspiration from soil layers [mm/s]
   REAL, DIMENSION(-NSNOW+1:NSOIL), INTENT(IN) :: DZSNSO !snow/soil layer depth [m]
-  REAL, DIMENSION(1:NSOIL), INTENT(IN)   :: SICE   !soil ice content [m3/m3]
+  REAL, DIMENSION(1:NSOIL), INTENT(INOUT):: SICE   !soil ice content [m3/m3]
 
   INTEGER,                     INTENT(IN) :: VEGTYP
 
@@ -6961,6 +6961,11 @@ ENDIF   ! CROPTYPE == 0
   REAL                                    :: imperv_eff !local impervious adjustment (fraction, 0-1)
   REAL                                    :: WMINUS !subsurface deficit [m]
   REAL                                    :: SUBDEF !accumulation of subsurface deficit [m]
+! Phase 4c: nvfortran 25.9 places SSTEP's device local work arrays
+! (RHSTTIN/CIIN, filled at "RHSTTIN(k) = RHSTT(K)") over the caller's
+! SICE array even though SICE is INTENT(IN).  Keep a scalar copy, rebuild
+! SMC from it after every SSTEP call, and restore SICE (NSOIL = 4 here).
+  REAL                                    :: SICE1,SICE2,SICE3,SICE4
 
 ! ----------------------------------------------------------------------
     RUNSRF = 0.0
@@ -6968,6 +6973,10 @@ ENDIF   ! CROPTYPE == 0
     RSAT   = 0.0
     SUBDEF = 0.0
     WMINUS = 0.0
+    SICE1 = SICE(1)
+    SICE2 = SICE(2)
+    SICE3 = SICE(3)
+    SICE4 = SICE(4)
 
 ! for the case when snowmelt water is too large
 
@@ -7115,6 +7124,10 @@ ENDIF   ! CROPTYPE == 0
                    SH2O   ,SMC    ,AI     ,BI     ,CI     , & !inout
                    RHSTT  ,SMCWTD ,QDRAIN ,DEEPRECH,                                 & !inout
                    WPLUS, WMINUS)                                     !out
+       SMC(1) = SH2O(1) + SICE1
+       SMC(2) = SH2O(2) + SICE2
+       SMC(3) = SH2O(3) + SICE3
+       SMC(4) = SH2O(4) + SICE4
        RSAT =  RSAT + WPLUS
        SUBDEF = SUBDEF + WMINUS
        QDRAIN_SAVE = QDRAIN_SAVE + QDRAIN
@@ -7178,6 +7191,12 @@ ENDIF   ! CROPTYPE == 0
         SH2O(IZ)     = MLIQ(IZ) / (DZSNSO(IZ)*1000.)
       END DO
    END IF
+
+! Phase 4c: enforce SOILWATER's INTENT(IN) contract for SICE.
+   SICE(1) = SICE1
+   SICE(2) = SICE2
+   SICE(3) = SICE3
+   SICE(4) = SICE4
 
   END SUBROUTINE SOILWATER
 
