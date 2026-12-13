@@ -11,6 +11,15 @@ MODULE module_sf_noahmpdrv
   USE ISO_C_BINDING, ONLY : C_INT, C_SIZE_T
 #endif
 
+  ! Noah-MP prognostic/diagnostic state stays resident on the device for the
+  ! whole run.  Only the small subset that the host modifies between hourly
+  ! calls is uploaded, and only the hydrology fields needed by the routing
+  ! driver are downloaded every hour.  Output/restart steps perform a full
+  ! download (see module_NoahMP_hrldas_driver.F).  Declared unconditionally
+  ! so the (non-GPU) driver can reference it; it is only set under
+  ! _OPENMP_GPU.
+  LOGICAL, SAVE :: noahmp_state_mapped = .FALSE.
+
 !----------------------------------------------------------------
 ! Minimal CUDA driver interface used to enlarge the device-side
 ! malloc heap (variable-length automatic arrays in Noah-MP device
@@ -734,6 +743,45 @@ CONTAINS
        noahmp_static_mapped = .TRUE.
     ENDIF
 
+    IF (gpu_ok .AND. .NOT. noahmp_state_mapped) THEN
+       ! All prognostic/accumulated Noah-MP state.  After this point the
+       ! implicit map(tofrom:) clauses of the hourly target region are no-ops
+       ! for these arrays because they are already present on the device.
+       !$omp target enter data map(to: &
+       !$omp& TSK, HFX, QFX, LH, GRDFLX, SMSTAV, SMSTOT, SFCRUNOFF, UDRUNOFF, &
+       !$omp& ALBEDO, SNOWC, SMOIS, SH2O, TSLB, SNOW, SNOWH, CANWAT, ACSNOM, &
+       !$omp& ACSNOW, EMISS, QSFC, Z0, ZNT, &
+       !$omp& ISNOWXY, TVXY, TGXY, CANICEXY, CANLIQXY, EAHXY, TAHXY, CMXY, &
+       !$omp& CHXY, FWETXY, SNEQVOXY, ALBOLDXY, QSNOWXY, QRAINXY, WSLAKEXY, &
+       !$omp& ZWTXY, WAXY, WTXY, TSNOXY, ZSNSOXY, SNICEXY, SNLIQXY, &
+       !$omp& LFMASSXY, RTMASSXY, STMASSXY, WOODXY, STBLCPXY, FASTCPXY, &
+       !$omp& XLAIXY, XSAIXY, TAUSSXY, SMOISEQ, SMCWTDXY, DEEPRECHXY, RECHXY, &
+       !$omp& T2MVXY, T2MBXY, Q2MVXY, Q2MBXY, TRADXY, NEEXY, GPPXY, NPPXY, &
+       !$omp& FVEGXY, RUNSFXY, RUNSBXY, ECANXY, EDIRXY, ETRANXY, FSAXY, &
+       !$omp& FIRAXY, APARXY, PSNXY, SAVXY, SAGXY, RSSUNXY, RSSHAXY, &
+       !$omp& ALBSNDXY, ALBSNIXY, BGAPXY, WGAPXY, TGVXY, TGBXY, CHVXY, CHBXY, &
+       !$omp& SHGXY, SHCXY, SHBXY, EVGXY, EVBXY, GHVXY, GHBXY, IRGXY, IRCXY, &
+       !$omp& IRBXY, TRXY, EVCXY, CHLEAFXY, CHUCXY, CHV2XY, CHB2XY)
+#ifdef WRF_HYDRO
+       !$omp target enter data map(to: &
+       !$omp& sfcheadrt, INFXSRT, soldrain, &
+       !$omp& ACCPRCP, ACCECAN, ACCETRAN, ACCEDIR, SOILSAT_TOP, SOILSAT, &
+       !$omp& SOILICE, SNOWT_AVG)
+#endif
+       noahmp_state_mapped = .TRUE.
+    ENDIF
+
+    IF (gpu_ok .AND. noahmp_state_mapped) THEN
+       ! Only fields that the host can modify between two hourly calls:
+       !  - TSLB/SMOIS/SH2O are refreshed by the routing/soil coupling,
+       !  - sfcheadrt is replaced by the overland routing surface head,
+       !  - XLAIXY (passed as LAI) is re-read from the LDASIN forcing.
+       !$omp target update to(TSLB, SMOIS, SH2O, XLAIXY)
+#ifdef WRF_HYDRO
+       !$omp target update to(sfcheadrt)
+#endif
+    ENDIF
+
     IF (gpu_ok) THEN
 !$omp target teams distribute parallel do collapse(2)
        JLOOP_G : DO J=jts,jte
@@ -765,6 +813,14 @@ CONTAINS
           ENDDO ILOOP_G
        ENDDO JLOOP_G
 !$omp end target teams distribute parallel do
+
+       ! The host routing driver consumes these fields immediately after the
+       ! LSM call, and TSLB/SMOIS/SH2O/XLAIXY are host-updated before the
+       ! next hourly call, so they must be synchronized every hour.
+       !$omp target update from(TSLB, SMOIS, SH2O, XLAIXY)
+#ifdef WRF_HYDRO
+       !$omp target update from(sfcheadrt, INFXSRT, soldrain)
+#endif
     ELSE
 #endif
     JLOOP : DO J=jts,jte

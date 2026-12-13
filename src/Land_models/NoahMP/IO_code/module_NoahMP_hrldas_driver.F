@@ -2,7 +2,7 @@ module module_NoahMP_hrldas_driver
 
   USE module_hrldas_netcdf_io
   USE module_sf_noahmp_groundwater
-  USE module_sf_noahmpdrv, only: noahmp_init, noahmplsm
+  USE module_sf_noahmpdrv, only: noahmp_init, noahmplsm, noahmp_state_mapped
   USE module_date_utilities
   USE orchestrator_base
   USE config_base, only: wrf_hydro, noah_lsm
@@ -1654,6 +1654,7 @@ end subroutine land_driver_ini
     integer :: ihr
     integer :: imin
     integer :: isec
+    logical :: gpu_full_sync  ! download complete Noah-MP state for output/restart
 
 !---------------------------------------------------------------------------------
 ! Read the forcing data.
@@ -1753,6 +1754,14 @@ end subroutine land_driver_ini
 #endif
 
 991  continue
+
+#ifdef _OPENMP_GPU
+     ! Snow assimilation (if enabled) overwrites the host SNOWH with the
+     ! analysis before the LSM call; push that one field back to the device.
+     IF (snow_assim == 1 .AND. noahmp_state_mapped) THEN
+        !$omp target update to(state%SNOWH)
+     ENDIF
+#endif
 
      where(XLAND > 1.5)   T_PHY(:,1,:) = 0.0  ! Prevent some overflow problems with ifort compiler [MB:20150812]
      where(XLAND > 1.5)   U_PHY(:,1,:) = 0.0
@@ -1895,6 +1904,55 @@ end subroutine land_driver_ini
 #endif
                 )
 
+#ifdef _OPENMP_GPU
+          ! With persistent device state the host copies of the Noah-MP
+          ! diagnostics are stale.  Download them only on steps that write
+          ! LDASOUT, a restart, or use the WTABLE host routine.  The upload
+          ! of the hourly hydro state happened inside noahmplsm().
+          gpu_full_sync = .FALSE.
+          IF (noahmp_state_mapped) THEN
+             IF (noah_lsm%output_timestep > 0) THEN
+                IF (mod(ITIME * noah_lsm%noah_timestep, noah_lsm%output_timestep) == 0) &
+                     gpu_full_sync = .TRUE.
+             ENDIF
+             IF (noah_lsm%restart_frequency_hours > 0) THEN
+                IF (mod(ITIME, int(noah_lsm%restart_frequency_hours*3600./nint(dtbl))) == 0) &
+                     gpu_full_sync = .TRUE.
+#ifdef WRF_HYDRO
+             ELSE
+                IF ( (olddate( 9:10) == "01") .and. (olddate(12:13) == "00") .and. &
+                     (olddate(15:16) == "00") .and. (olddate(18:19) == "00") ) &
+                     gpu_full_sync = .TRUE.
+#endif
+             ENDIF
+             IF (noah_lsm%RUNOFF_OPTION == 5 .and. mod(ITIME,STEPWTD) == 0) &
+                  gpu_full_sync = .TRUE.
+          ENDIF
+          IF (gpu_full_sync) THEN
+             !$omp target update from( &
+             !$omp& TSK, HFX, QFX, LH, GRDFLX, SMSTAV, SMSTOT, SFCRUNOFF, UDRUNOFF, &
+             !$omp& ALBEDO, SNOWC, SMOIS, SH2O, TSLB, state%SNOW, state%SNOWH, &
+             !$omp& CANWAT, ACSNOM, ACSNOW, EMISS, QSFC, Z0, ZNT, &
+             !$omp& ISNOWXY, TVXY, TGXY, CANICEXY, CANLIQXY, EAHXY, TAHXY, CMXY, &
+             !$omp& CHXY, FWETXY, SNEQVOXY, ALBOLDXY, QSNOWXY, QRAINXY, WSLAKEXY, &
+             !$omp& ZWTXY, WAXY, WTXY, state%TSNOXY, state%ZSNSOXY, state%SNICEXY, &
+             !$omp& state%SNLIQXY, LFMASSXY, RTMASSXY, STMASSXY, WOODXY, &
+             !$omp& STBLCPXY, FASTCPXY, LAI, XSAIXY, TAUSSXY, SMOISEQ, SMCWTDXY, &
+             !$omp& DEEPRECHXY, RECHXY, T2MVXY, T2MBXY, Q2MVXY, Q2MBXY, TRADXY, &
+             !$omp& NEEXY, GPPXY, NPPXY, FVEGXY, RUNSFXY, RUNSBXY, ECANXY, EDIRXY, &
+             !$omp& ETRANXY, FSAXY, FIRAXY, APARXY, PSNXY, SAVXY, SAGXY, RSSUNXY, &
+             !$omp& RSSHAXY, ALBSNDXY, ALBSNIXY, BGAPXY, WGAPXY, TGVXY, TGBXY, &
+             !$omp& CHVXY, CHBXY, SHGXY, SHCXY, SHBXY, EVGXY, EVBXY, GHVXY, GHBXY, &
+             !$omp& IRGXY, IRCXY, IRBXY, TRXY, EVCXY, CHLEAFXY, CHUCXY, CHV2XY, &
+             !$omp& CHB2XY)
+#ifdef WRF_HYDRO
+             !$omp target update from( &
+             !$omp& sfcheadrt, INFXSRT, soldrain, &
+             !$omp& ACCPRCP, ACCECAN, ACCETRAN, ACCEDIR, SOILSAT_TOP, SOILSAT, &
+             !$omp& SOILICE, SNOWT_AVG)
+#endif
+          ENDIF
+#endif
 
           call system_clock(count=count_after_sflx, count_rate=clock_rate)
           sflx_count_sum = sflx_count_sum + ( count_after_sflx - count_before_sflx )
