@@ -1302,7 +1302,9 @@ subroutine OverlandRouting_drv(did)
 #ifdef _OPENMP_GPU
         ! No host consumer of the hourly overland state when there are no
         ! lakes and no gwBaseSwCRT=3 channel coupling.  Keep it on device.
-        ogc_host_bypass = (rt_domain(did)%NLAKES .eq. 0) .and. &
+        ogc_host_bypass = (nlst(did)%OVRTSWCRT .eq. 1) .and. &
+                          (nlst(did)%rt_option .eq. 1) .and. &
+                          (rt_domain(did)%NLAKES .eq. 0) .and. &
                           (nlst(did)%GWBASESWCRT .ne. 3) .and. &
                           (nlst(did)%UDMP_OPT .eq. 0)
 #endif

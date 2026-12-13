@@ -986,7 +986,12 @@ END SUBROUTINE SUBMUSKINGCUNGE
             ! Pack the hourly overland inflow directly from the resident
             ! device field; no full-grid host copy or D2H is needed.
             !$omp target teams distribute parallel do private(i) if(gpu_ok)
+#ifdef MPP_LAND
+            do iyw = 1,yw_MPP_NLINKS
+               i = nlinks_index(iyw)
+#else
             do i = 1,NLINKS
+#endif
                qstrmvolrt_l(i) = ov_swchan(CHANXI(i),CHANYJ(i))
             enddo
          endif
@@ -1041,14 +1046,10 @@ END SUBROUTINE SUBMUSKINGCUNGE
                   qlink1_l(i) = 0.
                endif
             enddo
-            if (numprocs > 1) then
-               !$omp taskwait
-               !$omp target update from(qlink1_l)
-            endif
+            !$omp taskwait
+            !$omp target update from(qlink1_l)
             call MPP_CHANNEL_COM_REAL(Link_location,ixrt,jxrt,qlink1_l,NLINKS,99)
-            if (numprocs > 1) then
-               !$omp target update to(qlink1_l)
-            endif
+            !$omp target update to(qlink1_l)
             else
 #endif
             !$omp target teams distribute parallel do private(i,karea,kh,kz,kwp,kslope,kconv) if(gpu_ok) nowait depend(out: gpu_chain)
@@ -1307,47 +1308,46 @@ END SUBROUTINE SUBMUSKINGCUNGE
          !$omp taskwait
 
          ! Compute the end-of-hour flux once, after the final head update.
-            !$omp target teams distribute parallel do private(karea,kh,kz,kwp,kslope,kconv,i) if(gpu_ok)
+         !$omp target teams distribute parallel do private(karea,kh,kz,kwp,kslope,kconv,i) if(gpu_ok)
 #ifdef MPP_LAND
-            do iyw = 1,yw_MPP_NLINKS
-               i = nlinks_index(iyw)
+         do iyw = 1,yw_MPP_NLINKS
+            i = nlinks_index(iyw)
 #else
-            do i = 1,NLINKS
+         do i = 1,NLINKS
 #endif
-               if(TYPEL(i) == 0) then
-                  if (kivva_opt .eq. 1) then
-                     karea = CVOLTMP(i)/max(CHANLEN(i),1.e-8)
-                     kh = HLINKTMP(FROM_NODE(i))
-                     kz = 1.0/max(ChSSlp(i),1.e-8)
-                     kwp = Bw(i) + 2.0*kh*sqrt(1.0 + kz*kz)
-                     kslope = abs(ZELEV(FROM_NODE(i)) - ZELEV(TO_NODE(i))) &
-                              /max(CHANLEN(i),1.e-8)
-                     kslope = max(kslope,1.e-6)
-                     if ((karea .gt. 1.e-8) .and. (kwp .gt. 1.e-8)) then
-                        kconv = sqrt(kslope)/max(MannN(i),1.e-4) &
-                                /max(CHANLEN(i),1.e-8) &
-                                * (karea/kwp)**(2.0/3.0)
-                     else
-                        kconv = 0.0
-                     endif
-                     qlink1_l(i) = CVOLTMP(i)*kconv
+            if(TYPEL(i) == 0) then
+               if (kivva_opt .eq. 1) then
+                  karea = CVOLTMP(i)/max(CHANLEN(i),1.e-8)
+                  kh = HLINKTMP(FROM_NODE(i))
+                  kz = 1.0/max(ChSSlp(i),1.e-8)
+                  kwp = Bw(i) + 2.0*kh*sqrt(1.0 + kz*kz)
+                  kslope = abs(ZELEV(FROM_NODE(i)) - ZELEV(TO_NODE(i))) &
+                           /max(CHANLEN(i),1.e-8)
+                  kslope = max(kslope,1.e-6)
+                  if ((karea .gt. 1.e-8) .and. (kwp .gt. 1.e-8)) then
+                     kconv = sqrt(kslope)/max(MannN(i),1.e-4) &
+                             /max(CHANLEN(i),1.e-8) &
+                             * (karea/kwp)**(2.0/3.0)
                   else
-                     qlink1_l(i)=DIFFUSION(i,ZELEV(FROM_NODE(i)),ZELEV(TO_NODE(i)), &
-                        HLINKTMP(FROM_NODE(i)),HLINKTMP(TO_NODE(i)), &
-                        CHANLEN(i), MannN(i), Bw(i), ChSSlp(i))
+                     kconv = 0.0
                   endif
+                  qlink1_l(i) = CVOLTMP(i)*kconv
+               else
+                  qlink1_l(i)=DIFFUSION(i,ZELEV(FROM_NODE(i)),ZELEV(TO_NODE(i)), &
+                     HLINKTMP(FROM_NODE(i)),HLINKTMP(TO_NODE(i)), &
+                     CHANLEN(i), MannN(i), Bw(i), ChSSlp(i))
                endif
-            enddo
+            endif
+         enddo
 
 #ifdef MPP_LAND
-            if (numprocs > 1) then
-               !$omp taskwait
-               !$omp target update from(qlink1_l)
-            endif
-            call MPP_CHANNEL_COM_REAL(Link_location,ixrt,jxrt,qlink1_l,NLINKS,99)
-            if (numprocs > 1) then
-               !$omp target update to(qlink1_l)
-            endif
+         if (numprocs > 1) then
+            !$omp target update from(qlink1_l)
+         endif
+         call MPP_CHANNEL_COM_REAL(Link_location,ixrt,jxrt,qlink1_l,NLINKS,99)
+         if (numprocs > 1) then
+            !$omp target update to(qlink1_l)
+         endif
 #endif
 
 

@@ -769,9 +769,7 @@ CONTAINS
        !$omp& SOILICE, SNOWT_AVG)
 #endif
        noahmp_state_mapped = .TRUE.
-    ENDIF
-
-    IF (gpu_ok .AND. noahmp_state_mapped) THEN
+    ELSEIF (gpu_ok .AND. noahmp_state_mapped) THEN
        ! Only fields that the host can modify between two hourly calls:
        !  - TSLB/SMOIS/SH2O are refreshed by the routing/soil coupling,
        !  - sfcheadrt is replaced by the overland routing surface head,

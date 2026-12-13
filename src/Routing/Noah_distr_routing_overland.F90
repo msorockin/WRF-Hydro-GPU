@@ -165,14 +165,13 @@ subroutine overland_routing_gpu(ovrt_data, DT, DTRT_TER, IXRT, JXRT, q_sfcflx_x,
 
     scale = 1.0/float(IXRT*JXRT)
 
-    ov_qacc => qstrmvolrt_acc
     call init_overland_gpu_cache(IXRT,JXRT,ovrt_data,q_sfcflx_x,q_sfcflx_y,qstrmvolrt_acc)
 
+    ! infiltration_excess is produced on the device by disagg/subsurface.
+    if (.not. rg_infx_resident) then
+        !$omp target update to(ov_infx)
+    endif
     if (.not. ogc_host_bypass) then
-        ! infiltration_excess is produced on the device by disagg/subsurface.
-        if (.not. rg_infx_resident) then
-            !$omp target update to(ov_infx)
-        endif
         !$omp target update to(ov_swchan, ov_swlake, ov_qbdry)
     endif
 

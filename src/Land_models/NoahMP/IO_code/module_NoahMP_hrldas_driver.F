@@ -1973,6 +1973,15 @@ end subroutine land_driver_ini
                IMS,IME, JMS,JME, KMS,KME,                                 &
                ITS,ITE, JTS,JTE, KTS,KTE )
 
+#ifdef _OPENMP_GPU
+           IF (noahmp_state_mapped) THEN
+              ! WTABLE is a host routine; push the fields it modified back
+              ! to the persistent device state before the next LSM step.
+              !$omp target update to(ZWTXY, SMCWTDXY, DEEPRECHXY, RECHXY, &
+              !$omp& WAXY, WTXY, SMOIS, SH2O)
+           ENDIF
+#endif
+
  ENDIF
 
 !------------------------------------------------------------------------

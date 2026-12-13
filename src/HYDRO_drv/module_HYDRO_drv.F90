@@ -599,7 +599,8 @@ contains
 
 
 #ifdef _OPENMP_GPU
-        ov_fast = (nlst(did)%OVRTSWCRT .ne. 0) .and. &
+        ov_fast = (nlst(did)%OVRTSWCRT .eq. 1) .and. &
+                  (nlst(did)%rt_option .eq. 1) .and. &
                   (RT_DOMAIN(did)%NLAKES .eq. 0) .and. &
                   (nlst(did)%GWBASESWCRT .ne. 3) .and. &
                   (nlst(did)%UDMP_OPT .eq. 0)
@@ -934,9 +935,10 @@ contains
         logical :: qstrm_dev
 
 #ifdef _OPENMP_GPU
-        qstrm_dev = (RT_DOMAIN(did)%NLAKES .eq. 0) .and. &
+        qstrm_dev = (nlst(did)%OVRTSWCRT .eq. 1) .and. &
+                    (nlst(did)%rt_option .eq. 1) .and. &
+                    (RT_DOMAIN(did)%NLAKES .eq. 0) .and. &
                     (nlst(did)%GWBASESWCRT .ne. 3) .and. &
-                    (nlst(did)%OVRTSWCRT .ne. 0) .and. &
                     (nlst(did)%UDMP_OPT .eq. 0)
 #else
         qstrm_dev = .false.
