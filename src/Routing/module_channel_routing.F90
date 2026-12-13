@@ -993,8 +993,10 @@ END SUBROUTINE SUBMUSKINGCUNGE
 
          crnt_gpu: DO
             DT_STEPS = INT(DT/DTCT)
-            ! One reset kernel instead of two: QSUM/QSUM8/QLateral and the
-            ! lake accumulators have no cross-dependency.
+            ! Reset + first flux, fused.  The two loops write disjoint arrays
+            ! and have no cross-dependency.
+#ifdef MPP_LAND
+            if (numprocs > 1) then
             !$omp target teams distribute parallel do if(gpu_ok) nowait depend(out: gpu_chain)
             do i = 1,max(NLINKS,NLAKES)
                if (i .le. NLINKS) then
@@ -1008,43 +1010,9 @@ END SUBROUTINE SUBMUSKINGCUNGE
                endif
             enddo
 
-            !$omp target teams distribute parallel do private(i) if(gpu_ok) nowait depend(inout: gpu_chain)
-#ifdef MPP_LAND
-            do iyw = 1,yw_MPP_NLINKS
-               i = nlinks_index(iyw)
-#else
-            do i = 1,NLINKS
-#endif
-               if(CH_NETRT_L(i) .eq. 0 .and. LAKE_MSKRT_L(i) .lt. 0) then
-                  QLateral(CH_NETLNK_L(i)) = ((QSTRMVOLRT_L(i)+QINFLOWBASE_L(i)) &
-                     /DT_STEPS*node_area(i)/1000/DTCT)
-               elseif(LAKE_MSKRT_L(i) .gt. 0 .and. CH_NETRT_L(i) .le. 0) then
-                  !$omp atomic update
-                  qllake8_l(LAKE_MSKRT_L(i)) = qllake8_l(LAKE_MSKRT_L(i)) + &
-                     (LAKEINFLORT_L(i)+QINFLOWBASE_L(i))/DT_STEPS*node_area(i)/1000/DTCT
-               elseif(CH_NETRT_L(i) .gt. 0) then
-                  QLateral(CH_NETLNK_L(i)) = qlakeo_l(CH_NETRT_L(i))
-               endif
-            enddo
-
-#ifdef MPP_LAND
-            if (numprocs > 1) then
-               !$omp taskwait
-               !$omp target update from(QLateral)
-            endif
-            call MPP_CHANNEL_COM_REAL(Link_location,ixrt,jxrt,QLateral,NLINKS,99)
-            if (numprocs > 1) then
-               !$omp target update to(QLateral)
-            endif
-#endif
-
             !$omp target teams distribute parallel do private(karea,kh,kz,kwp,kslope,kconv,i) if(gpu_ok) nowait depend(inout: gpu_chain)
-#ifdef MPP_LAND
             do iyw = 1,yw_MPP_NLINKS
                i = nlinks_index(iyw)
-#else
-            do i = 1,NLINKS
-#endif
                if (TYPEL(i) .eq. 0 .AND. HLINKTMP(FROM_NODE(i)) .gt. RETDEP_CHAN) then
                   if(from_node(i) .ne. to_node(i) .and. (to_node(i) .gt. 0) .and. (from_node(i) .gt. 0)) then
                      if (kivva_opt .eq. 1) then
@@ -1073,8 +1041,6 @@ END SUBROUTINE SUBMUSKINGCUNGE
                   qlink1_l(i) = 0.
                endif
             enddo
-
-#ifdef MPP_LAND
             if (numprocs > 1) then
                !$omp taskwait
                !$omp target update from(qlink1_l)
@@ -1083,8 +1049,53 @@ END SUBROUTINE SUBMUSKINGCUNGE
             if (numprocs > 1) then
                !$omp target update to(qlink1_l)
             endif
+            else
+#endif
+            !$omp target teams distribute parallel do private(i,karea,kh,kz,kwp,kslope,kconv) if(gpu_ok) nowait depend(out: gpu_chain)
+            do i = 1,max(NLINKS,NLAKES)
+               if (i .le. NLINKS) then
+                  QSUM(i) = 0.0
+                  QSUM8(i) = 0.0
+                  QLateral(i) = 0.0
+                  if (TYPEL(i) .eq. 0 .AND. HLINKTMP(FROM_NODE(i)) .gt. RETDEP_CHAN) then
+                     if(from_node(i) .ne. to_node(i) .and. (to_node(i) .gt. 0) .and. (from_node(i) .gt. 0)) then
+                        if (kivva_opt .eq. 1) then
+                           karea = CVOLTMP(i)/max(CHANLEN(i),1.e-8)
+                           kh = HLINKTMP(FROM_NODE(i))
+                           kz = 1.0/max(ChSSlp(i),1.e-8)
+                           kwp = Bw(i) + 2.0*kh*sqrt(1.0 + kz*kz)
+                           kslope = abs(ZELEV(FROM_NODE(i)) - ZELEV(TO_NODE(i))) &
+                                    /max(CHANLEN(i),1.e-8)
+                           kslope = max(kslope,1.e-6)
+                           if ((karea .gt. 1.e-8) .and. (kwp .gt. 1.e-8)) then
+                              kconv = sqrt(kslope)/max(MannN(i),1.e-4) &
+                                      /max(CHANLEN(i),1.e-8) &
+                                      * (karea/kwp)**(2.0/3.0)
+                           else
+                              kconv = 0.0
+                           endif
+                           qlink1_l(i) = CVOLTMP(i)*kconv
+                        else
+                           qlink1_l(i)=DIFFUSION(i,ZELEV(FROM_NODE(i)),ZELEV(TO_NODE(i)), &
+                              HLINKTMP(FROM_NODE(i)),HLINKTMP(TO_NODE(i)), &
+                              CHANLEN(i), MannN(i), Bw(i), ChSSlp(i))
+                        endif
+                     endif
+                  else
+                     qlink1_l(i) = 0.
+                  endif
+               endif
+               if (i .le. NLAKES) then
+                  qlakei8_l(i) = 0.d0
+                  qllake8_l(i) = 0.d0
+               endif
+            enddo
+#ifdef MPP_LAND
+            endif
 #endif
 
+            ! Lateral inflow and QSUM8 accumulation, fused.  QLateral and
+            ! QSUM8 are disjoint; QSUM8 consumes the qlink1_l written above.
             !$omp target teams distribute parallel do private(i) if(gpu_ok) nowait depend(inout: gpu_chain)
 #ifdef MPP_LAND
             do iyw = 1,yw_MPP_NLINKS
@@ -1092,6 +1103,16 @@ END SUBROUTINE SUBMUSKINGCUNGE
 #else
             do i = 1,NLINKS
 #endif
+               if(CH_NETRT_L(i) .eq. 0 .and. LAKE_MSKRT_L(i) .lt. 0) then
+                  QLateral(CH_NETLNK_L(i)) = ((QSTRMVOLRT_L(i)+QINFLOWBASE_L(i)) &
+                     /DT_STEPS*node_area(i)/1000/DTCT)
+               elseif(LAKE_MSKRT_L(i) .gt. 0 .and. CH_NETRT_L(i) .le. 0) then
+                  !$omp atomic update
+                  qllake8_l(LAKE_MSKRT_L(i)) = qllake8_l(LAKE_MSKRT_L(i)) + &
+                     (LAKEINFLORT_L(i)+QINFLOWBASE_L(i))/DT_STEPS*node_area(i)/1000/DTCT
+               elseif(CH_NETRT_L(i) .gt. 0) then
+                  QLateral(CH_NETLNK_L(i)) = qlakeo_l(CH_NETRT_L(i))
+               endif
                if(TYPEL(i) .eq. 0) then
                   !$omp atomic update
                   QSUM8(TO_NODE(i)) = QSUM8(TO_NODE(i)) + qlink1_l(i)
@@ -1101,10 +1122,13 @@ END SUBROUTINE SUBMUSKINGCUNGE
 #ifdef MPP_LAND
             if (numprocs > 1) then
                !$omp taskwait
+               !$omp target update from(QLateral)
                !$omp target update from(QSUM8)
             endif
+            call MPP_CHANNEL_COM_REAL(Link_location,ixrt,jxrt,QLateral,NLINKS,99)
             call MPP_CHANNEL_COM_REAL8(Link_location,ixrt,jxrt,qsum8,NLINKS,0)
             if (numprocs > 1) then
+               !$omp target update to(QLateral)
                !$omp target update to(QSUM8)
             endif
 #endif
@@ -1274,7 +1298,16 @@ END SUBROUTINE SUBMUSKINGCUNGE
             endif
 #endif
 
-            !$omp target teams distribute parallel do private(karea,kh,kz,kwp,kslope,kconv,i) if(gpu_ok) nowait depend(inout: gpu_chain)
+            KRT = KRT + 1
+            if(KRT .eq. DT_STEPS) exit crnt_gpu
+         enddo crnt_gpu
+
+         ! Drain the last sub-step's asynchronous kernels before the final
+         ! copy back and the implicit end-of-data synchronization.
+         !$omp taskwait
+
+         ! Compute the end-of-hour flux once, after the final head update.
+            !$omp target teams distribute parallel do private(karea,kh,kz,kwp,kslope,kconv,i) if(gpu_ok)
 #ifdef MPP_LAND
             do iyw = 1,yw_MPP_NLINKS
                i = nlinks_index(iyw)
@@ -1317,13 +1350,6 @@ END SUBROUTINE SUBMUSKINGCUNGE
             endif
 #endif
 
-            KRT = KRT + 1
-            if(KRT .eq. DT_STEPS) exit crnt_gpu
-         enddo crnt_gpu
-
-         ! Drain the last sub-step's asynchronous kernels before the final
-         ! copy back and the implicit end-of-data synchronization.
-         !$omp taskwait
 
          !$omp target teams distribute parallel do if(gpu_ok)
          do i = 1,NLINKS
