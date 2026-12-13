@@ -27,6 +27,7 @@ module overland_gpu_fields
     real,    pointer, contiguous, save, dimension(:,:) :: ov_swchan, ov_swlake
     real,    pointer, contiguous, save, dimension(:,:) :: ov_qbdry
     real,    pointer, contiguous, save, dimension(:,:) :: ov_qsfc_x, ov_qsfc_y
+    real,    pointer, contiguous, save, dimension(:,:) :: ov_qacc
 end module overland_gpu_fields
 
 !-----------------------------------------------------------------------
@@ -36,6 +37,11 @@ module overland_gpu_cache
     implicit none
     logical, save :: ogc_initialized = .false.
     logical, save :: ogc_retdep_synced = .false.
+    ! True when the host does not need the hourly overland routing fields:
+    ! no lakes and no gwBaseSwCRT=3 channel coupling.  In that case the
+    ! mutable overland state stays on the device and is only downloaded for
+    ! restart/output.
+    logical, save :: ogc_host_bypass = .false.
     integer, save :: ogc_ix = -1, ogc_jx = -1
 
     ! Internal device-resident work buffers only.
@@ -45,7 +51,7 @@ module overland_gpu_cache
     real,    allocatable, save, dimension(:) :: ogc_qbdryt
 end module overland_gpu_cache
 
-subroutine init_overland_gpu_cache(ix,jx,ovrt_data,q_sfcflx_x,q_sfcflx_y)
+subroutine init_overland_gpu_cache(ix,jx,ovrt_data,q_sfcflx_x,q_sfcflx_y,qstrmvolrt_acc)
     use overland_data
     use overland_gpu_fields
     use overland_gpu_cache
@@ -53,6 +59,7 @@ subroutine init_overland_gpu_cache(ix,jx,ovrt_data,q_sfcflx_x,q_sfcflx_y)
     integer, intent(in) :: ix,jx
     type (overland_struct), intent(inout) :: ovrt_data
     real, dimension(ix,jx), intent(inout), target :: q_sfcflx_x, q_sfcflx_y
+    real, dimension(ix,jx), intent(inout), target :: qstrmvolrt_acc
     integer :: i,j
 
     if (ogc_initialized .and. ogc_ix == ix .and. ogc_jx == jx) return
@@ -88,19 +95,29 @@ subroutine init_overland_gpu_cache(ix,jx,ovrt_data,q_sfcflx_x,q_sfcflx_y)
     ov_qbdry     => ovrt_data%control%boundary_flux
     ov_qsfc_x    => q_sfcflx_x
     ov_qsfc_y    => q_sfcflx_y
+    ov_qacc      => qstrmvolrt_acc
 
     ogc_acc_ch(1)  = 0.d0
     ogc_acc_lake(1)= 0.d0
     ogc_qbdryt(1)  = 0.0
 
-    ! Static fields are mapped once; all mutable fields are mapped as
-    ! alloc (no host-to-device copy here) and synchronized per call with
-    ! target update on the same host addresses.
-    !$omp target enter data map(to: ov_dist, ov_slope, ov_slope_idx, &
-    !$omp& ov_rough, ov_retdep, ov_chnet, ov_lakemask) &
-    !$omp& map(alloc: ov_infx, ov_head, ov_swchan, ov_swlake, ov_qbdry, &
-    !$omp& ov_qsfc_x, ov_qsfc_y, ogc_dh, ogc_dh_tmp, ogc_qbdry_tmp, &
-    !$omp& ogc_edge, ogc_acc_ch, ogc_acc_lake, ogc_qbdryt)
+    ! Static fields are mapped once.  With ogc_host_bypass the cumulative
+    ! overland fields are seeded from the host once and then stay resident;
+    ! otherwise the old per-hour host synchronization path is retained.
+    if (ogc_host_bypass) then
+       !$omp target enter data map(to: ov_dist, ov_slope, ov_slope_idx, &
+       !$omp& ov_rough, ov_retdep, ov_chnet, ov_lakemask, ov_swlake, &
+       !$omp& ov_qbdry, ov_qacc) &
+       !$omp& map(alloc: ov_infx, ov_head, ov_swchan, ov_qsfc_x, ov_qsfc_y, &
+       !$omp& ogc_dh, ogc_dh_tmp, ogc_qbdry_tmp, &
+       !$omp& ogc_edge, ogc_acc_ch, ogc_acc_lake, ogc_qbdryt)
+    else
+       !$omp target enter data map(to: ov_dist, ov_slope, ov_slope_idx, &
+       !$omp& ov_rough, ov_retdep, ov_chnet, ov_lakemask) &
+       !$omp& map(alloc: ov_infx, ov_head, ov_swchan, ov_swlake, ov_qbdry, &
+       !$omp& ov_qsfc_x, ov_qsfc_y, ogc_dh, ogc_dh_tmp, ogc_qbdry_tmp, &
+       !$omp& ogc_edge, ogc_acc_ch, ogc_acc_lake, ogc_qbdryt)
+    endif
 
     !$omp target teams distribute parallel do collapse(2)
     do j=1,jx
@@ -125,7 +142,7 @@ end subroutine init_overland_gpu_cache
 
 
 
-subroutine overland_routing_gpu(ovrt_data, DT, DTRT_TER, IXRT, JXRT, q_sfcflx_x, q_sfcflx_y)
+subroutine overland_routing_gpu(ovrt_data, DT, DTRT_TER, IXRT, JXRT, q_sfcflx_x, q_sfcflx_y, qstrmvolrt_acc)
     use overland_data
     use overland_gpu_fields
     use overland_gpu_cache
@@ -139,6 +156,7 @@ subroutine overland_routing_gpu(ovrt_data, DT, DTRT_TER, IXRT, JXRT, q_sfcflx_x,
     REAL, INTENT(IN) :: DT, DTRT_TER
     integer, INTENT(IN) :: ixrt, jxrt
     real, dimension(IXRT,JXRT), intent(inout) :: q_sfcflx_x,q_sfcflx_y
+    real, dimension(IXRT,JXRT), intent(inout), target :: qstrmvolrt_acc
 
     integer :: i,j,sfcrt_flag
     real :: pre_infx, chan1, lake1, qbdry1
@@ -147,13 +165,16 @@ subroutine overland_routing_gpu(ovrt_data, DT, DTRT_TER, IXRT, JXRT, q_sfcflx_x,
 
     scale = 1.0/float(IXRT*JXRT)
 
-    call init_overland_gpu_cache(IXRT,JXRT,ovrt_data,q_sfcflx_x,q_sfcflx_y)
+    ov_qacc => qstrmvolrt_acc
+    call init_overland_gpu_cache(IXRT,JXRT,ovrt_data,q_sfcflx_x,q_sfcflx_y,qstrmvolrt_acc)
 
-    ! infiltration_excess is produced on the device by disagg/subsurface.
-    if (.not. rg_infx_resident) then
-        !$omp target update to(ov_infx)
+    if (.not. ogc_host_bypass) then
+        ! infiltration_excess is produced on the device by disagg/subsurface.
+        if (.not. rg_infx_resident) then
+            !$omp target update to(ov_infx)
+        endif
+        !$omp target update to(ov_swchan, ov_swlake, ov_qbdry)
     endif
-    !$omp target update to(ov_swchan, ov_swlake, ov_qbdry)
 
 #ifdef HYDRO_D
     ! Pre-routing mass balance on the GPU (diagnostics only).
@@ -263,9 +284,11 @@ subroutine overland_routing_gpu(ovrt_data, DT, DTRT_TER, IXRT, JXRT, q_sfcflx_x,
 #endif
 #endif
 
-    ! One device -> host transfer of the fields needed by the next CPU blocks.
-    !$omp target update from(ov_head, ov_swchan, ov_swlake, ov_qbdry, &
-    !$omp& ov_qsfc_x, ov_qsfc_y)
+    if (.not. ogc_host_bypass) then
+        ! One device -> host transfer of the fields needed by the next CPU blocks.
+        !$omp target update from(ov_head, ov_swchan, ov_swlake, ov_qbdry, &
+        !$omp& ov_qsfc_x, ov_qsfc_y)
+    endif
 
     if (.not. ogc_retdep_synced) then
         !$omp target update from(ov_retdep)
@@ -283,7 +306,8 @@ subroutine OverlandRouting( &
     ixrt, &       ! routing grid x size
     jxrt, &      ! routing grid y size
     q_sfcflx_x, &! accumulated x flux
-    q_sfcflx_y  &! accumulated y flux
+    q_sfcflx_y, &! accumulated y flux
+    qstrmvolrt_acc &! accumulated channel inflow
     )
 #ifdef MPP_LAND
     use module_mpp_land, only:  mpp_land_max_int1,  sum_real1, my_id, io_id, numprocs
@@ -296,6 +320,7 @@ subroutine OverlandRouting( &
     integer, INTENT(IN) :: ixrt, jxrt, rt_option
     !REAL, INTENT(out), DIMENSION(IXRT,JXRT)   :: SFCHEADSUBRT  ! moved into overland_data%control
     real, dimension(IXRT,JXRT), intent(inout) :: q_sfcflx_x,q_sfcflx_y
+    real, dimension(IXRT,JXRT), intent(inout), target :: qstrmvolrt_acc
 
     ! REMOVED VARIABLES
     !INTEGER, INTENT(INOUT), DIMENSION(IXRT,JXRT) :: LAKE_MSKRT
@@ -324,7 +349,7 @@ subroutine OverlandRouting( &
 
 #ifdef _OPENMP_GPU
     if (rt_option == 1) then
-        call overland_routing_gpu(ovrt_data, DT, DTRT_TER, IXRT, JXRT, q_sfcflx_x, q_sfcflx_y)
+        call overland_routing_gpu(ovrt_data, DT, DTRT_TER, IXRT, JXRT, q_sfcflx_x, q_sfcflx_y, qstrmvolrt_acc)
         return
     endif
 #endif
@@ -730,6 +755,7 @@ subroutine ov_rtng_gpu(ovrt_data, DT, DTRT_TER, IXRT, JXRT, q_sfcflx_x, q_sfcflx
     do j=1,JXRT
         do i=1,IXRT
             ov_head(i,j) = ov_infx(i,j)
+            ov_swchan(i,j) = 0.0
             ov_qsfc_x(i,j) = 0.0
             ov_qsfc_y(i,j) = 0.0
         enddo
@@ -786,6 +812,17 @@ subroutine ov_rtng_gpu(ovrt_data, DT, DTRT_TER, IXRT, JXRT, q_sfcflx_x, q_sfcflx
             ogc_dh, ogc_dh_tmp, ogc_qbdry_tmp, ogc_edge, .true.)
 
     END DO
+
+    if (ogc_host_bypass) then
+        ! Accumulate the hourly channel inflow on the device.  The host
+        ! mirror QSTRMVOLRT_ACC is refreshed only for restart/output.
+        !$omp target teams distribute parallel do collapse(2)
+        do j=1,JXRT
+            do i=1,IXRT
+                ov_qacc(i,j) = ov_qacc(i,j) + ov_swchan(i,j)
+            enddo
+        enddo
+    endif
 
     ! Read back the accumulators after the synchronous KRT loop.
     !$omp target update from(ogc_acc_ch, ogc_acc_lake, ogc_qbdryt)

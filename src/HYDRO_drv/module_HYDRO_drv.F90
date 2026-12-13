@@ -579,6 +579,7 @@ contains
         implicit none
         integer:: did
         integer:: rst_out
+        logical :: ov_fast
 
 !       call HYDRO_out(did)
 
@@ -597,6 +598,15 @@ contains
 !          endif
 
 
+#ifdef _OPENMP_GPU
+        ov_fast = (nlst(did)%OVRTSWCRT .ne. 0) .and. &
+                  (RT_DOMAIN(did)%NLAKES .eq. 0) .and. &
+                  (nlst(did)%GWBASESWCRT .ne. 3) .and. &
+                  (nlst(did)%UDMP_OPT .eq. 0)
+#else
+        ov_fast = .false.
+#endif
+
         if (nlst(did)%GWBASESWCRT        .ne. 0 .or. &
             nlst(did)%SUBRTSWCRT         .ne. 0 .or. &
             nlst(did)%OVRTSWCRT          .ne. 0 .or. &
@@ -606,8 +616,12 @@ contains
 ! step 1) disaggregate specific fields from LSM to Hydro grid
             if(nlst(did)%channel_only .eq. 0 .and. nlst(did)%channelBucket_only .eq. 0) then
 
-                RT_DOMAIN(did)%overland%streams_and_lakes%surface_water_to_channel = zeroFlt
-                RT_DOMAIN(did)%LAKE_INFLORT_DUM = rt_domain(did)%overland%streams_and_lakes%surface_water_to_lake
+                if (.not. ov_fast) then
+                    RT_DOMAIN(did)%overland%streams_and_lakes%surface_water_to_channel = zeroFlt
+                endif
+                if (RT_DOMAIN(did)%NLAKES .gt. 0) then
+                    RT_DOMAIN(did)%LAKE_INFLORT_DUM = rt_domain(did)%overland%streams_and_lakes%surface_water_to_lake
+                endif
 
                 if(nlst(did)%SUBRTSWCRT .ne. 0 .or. nlst(did)%OVRTSWCRT .ne. 0) then
                     call disaggregateDomain_drv(did)
@@ -686,10 +700,14 @@ contains
 #endif
 #endif
 
-                RT_DOMAIN(did)%QSTRMVOLRT_TS = rt_domain(did)%overland%streams_and_lakes%surface_water_to_channel
-                RT_DOMAIN(did)%QSTRMVOLRT_ACC = RT_DOMAIN(did)%QSTRMVOLRT_ACC + RT_DOMAIN(did)%QSTRMVOLRT_TS
+                if (.not. ov_fast) then
+                    RT_DOMAIN(did)%QSTRMVOLRT_TS = rt_domain(did)%overland%streams_and_lakes%surface_water_to_channel
+                    RT_DOMAIN(did)%QSTRMVOLRT_ACC = RT_DOMAIN(did)%QSTRMVOLRT_ACC + RT_DOMAIN(did)%QSTRMVOLRT_TS
+                endif
 
-                RT_DOMAIN(did)%LAKE_INFLORT_TS = rt_domain(did)%overland%streams_and_lakes%surface_water_to_lake-RT_DOMAIN(did)%LAKE_INFLORT_DUM
+                if (RT_DOMAIN(did)%NLAKES .gt. 0) then
+                    RT_DOMAIN(did)%LAKE_INFLORT_TS = rt_domain(did)%overland%streams_and_lakes%surface_water_to_lake-RT_DOMAIN(did)%LAKE_INFLORT_DUM
+                endif
 
 #ifdef HYDRO_D
                 call system_clock(count=clock_count_1, count_rate=clock_rate)
@@ -913,6 +931,16 @@ contains
 
         implicit none
         integer, intent(in) :: did
+        logical :: qstrm_dev
+
+#ifdef _OPENMP_GPU
+        qstrm_dev = (RT_DOMAIN(did)%NLAKES .eq. 0) .and. &
+                    (nlst(did)%GWBASESWCRT .ne. 3) .and. &
+                    (nlst(did)%OVRTSWCRT .ne. 0) .and. &
+                    (nlst(did)%UDMP_OPT .eq. 0)
+#else
+        qstrm_dev = .false.
+#endif
 
 !-------------------------------------------------------------------
 !-------------------------------------------------------------------
@@ -995,8 +1023,8 @@ contains
                     , rt_domain(did)%CH_LNKRT_SL,   &
                     nlst(did)%GwBaseSwCRT, gw2d(did)%ho, gw2d(did)%qgw_chanrt, &
                     nlst(did)%gwChanCondSw, nlst(did)%gwChanCondConstIn, &
-                    nlst(did)%gwChanCondConstOut, rt_domain(did)%velocity, rt_domain(did)%qloss &
-                    )
+                    nlst(did)%gwChanCondConstOut, rt_domain(did)%velocity, rt_domain(did)%qloss, &
+                    qstrm_dev )
             endif
 
             if((nlst(did)%gwBaseSwCRT == 3) .and. (nlst(did)%gwChanCondSw .eq. 1)) then
@@ -1032,6 +1060,7 @@ contains
         use module_mpp_land, only: MPP_LAND_COM_REAL, numprocs
 #endif
         use routing_gpu_persistent, only: rg_agg_mapped
+        use overland_gpu_cache, only: ogc_host_bypass
         implicit none
         integer, intent(in) :: IX,JX,NSOIL,IXRT,JXRT,AGGFACTRT
         real, dimension(IXRT,JXRT), intent(in) :: surface_water_head_routing
@@ -1050,9 +1079,17 @@ contains
         real, dimension(NSOIL) :: sh2oag
 
         if (.not. rg_agg_mapped) then
-           !$omp target enter data map(to: surface_water_head_routing, distance_to_neighbor, &
-           !$omp& sh2owgt, infxswgt) &
-           !$omp& map(alloc: sh2ox, smc, surface_water_head_lsm)
+           if (ogc_host_bypass) then
+              ! surface_water_head_routing is already resident from overland.
+              !$omp target enter data map(to: distance_to_neighbor, &
+              !$omp& sh2owgt, infxswgt) &
+              !$omp& map(alloc: surface_water_head_routing, sh2ox, smc, &
+              !$omp& surface_water_head_lsm)
+           else
+              !$omp target enter data map(to: surface_water_head_routing, &
+              !$omp& distance_to_neighbor, sh2owgt, infxswgt) &
+              !$omp& map(alloc: sh2ox, smc, surface_water_head_lsm)
+           endif
            rg_agg_mapped = .true.
         endif
         !$omp target teams distribute parallel do collapse(2) &
@@ -1142,6 +1179,7 @@ contains
     ! Called only when a restart or an output that reads them is written.
     !--------------------------------------------------------------------------
     subroutine sync_agg_diag_to_host(did)
+        use overland_gpu_cache, only: ogc_host_bypass
         implicit none
         integer, intent(in) :: did
 
@@ -1150,6 +1188,16 @@ contains
         ! Make sure the current hour's aggregation target region has completed
         ! before copying the device state back to the host mirrors.
         !$omp taskwait
+
+        if (ogc_host_bypass) then
+           ! Refresh the host mirrors of the resident overland state only on
+           ! steps that write a restart or an output that reads it.
+           !$omp target update from(RT_DOMAIN(did)%QSTRMVOLRT_ACC)
+           !$omp target update from(RT_DOMAIN(did)%overland%control%surface_water_head_routing)
+           !$omp target update from(RT_DOMAIN(did)%overland%control%boundary_flux)
+           !$omp target update from(RT_DOMAIN(did)%overland%streams_and_lakes%surface_water_to_lake)
+           !$omp target update from(RT_DOMAIN(did)%q_sfcflx_x, RT_DOMAIN(did)%q_sfcflx_y)
+        endif
 
         !$omp target update from(RT_DOMAIN(did)%subsurface%grid_transform%smcrt)
         !$omp target update from(RT_DOMAIN(did)%INFXSWGT)

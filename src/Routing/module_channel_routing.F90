@@ -563,8 +563,11 @@ END SUBROUTINE SUBMUSKINGCUNGE
 #endif
        , CH_LNKRT_SL &
        ,gwBaseSwCRT, gwHead, qgw_chanrt, gwChanCondSw, gwChanCondConstIn, &
-       gwChanCondConstOut, velocity, qloss)
+       gwChanCondConstOut, velocity, qloss, qstrm_on_device)
 
+#ifdef _OPENMP_GPU
+        use overland_gpu_fields, only: ov_swchan
+#endif
 
        IMPLICIT NONE
 
@@ -683,6 +686,7 @@ END SUBROUTINE SUBMUSKINGCUNGE
         integer :: n, kk2, nt, nsteps  ! tmp
 
         logical :: gpu_ok
+        logical, intent(in) :: qstrm_on_device
         integer :: kivva_opt
         real :: h_area, h_hl, h_hu, h_hr, h_hrold, h_fl, h_fr, h_err, h_test
         integer :: h_iter
@@ -959,7 +963,11 @@ END SUBROUTINE SUBMUSKINGCUNGE
 #else
          do i = 1,NLINKS
 #endif
-            qstrmvolrt_l(i) = QSTRMVOLRT(CHANXI(i),CHANYJ(i))
+            if (.not. qstrm_on_device) then
+               qstrmvolrt_l(i) = QSTRMVOLRT(CHANXI(i),CHANYJ(i))
+            else
+               qstrmvolrt_l(i) = 0.0
+            endif
             qinflowbase_l(i) = QINFLOWBASE(CHANXI(i),CHANYJ(i))
             lakeinflort_l(i) = LAKEINFLORT(CHANXI(i),CHANYJ(i))
             ch_netlnk_l(i) = CH_NETLNK(CHANXI(i),CHANYJ(i))
@@ -973,6 +981,15 @@ END SUBROUTINE SUBMUSKINGCUNGE
 !$omp& qstrmvolrt_l, qinflowbase_l, lakeinflort_l, lakenode) &
 !$omp& map(tofrom: qlink1_l, qlateral, hlink, cvol, hlinktmp, cvoltmp, cd, qsum, qsum8, &
 !$omp& qlakei8_l, qlakeo_l, qllake8_l) if(gpu_ok)
+
+         if (qstrm_on_device) then
+            ! Pack the hourly overland inflow directly from the resident
+            ! device field; no full-grid host copy or D2H is needed.
+            !$omp target teams distribute parallel do private(i) if(gpu_ok)
+            do i = 1,NLINKS
+               qstrmvolrt_l(i) = ov_swchan(CHANXI(i),CHANYJ(i))
+            enddo
+         endif
 
          crnt_gpu: DO
             DT_STEPS = INT(DT/DTCT)

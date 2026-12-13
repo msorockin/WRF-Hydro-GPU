@@ -1292,10 +1292,20 @@ end subroutine SubsurfaceRouting_drv
 subroutine OverlandRouting_drv(did)
     use module_RT_data, only: rt_domain
     use config_base, only: nlst
+#ifdef _OPENMP_GPU
+    use overland_gpu_cache, only: ogc_host_bypass
+#endif
 
     implicit none
     integer :: did
     if(nlst(did)%OVRTSWCRT .eq. 1) then
+#ifdef _OPENMP_GPU
+        ! No host consumer of the hourly overland state when there are no
+        ! lakes and no gwBaseSwCRT=3 channel coupling.  Keep it on device.
+        ogc_host_bypass = (rt_domain(did)%NLAKES .eq. 0) .and. &
+                          (nlst(did)%GWBASESWCRT .ne. 3) .and. &
+                          (nlst(did)%UDMP_OPT .eq. 0)
+#endif
         !call OverlandRouting (nlst_rt(did)%DT, nlst_rt(did)%DTRT_TER, nlst_rt(did)%rt_option, &
             !         rt_domain(did)%ixrt, rt_domain(did)%jxrt,rt_domain(did)%overland%streams_and_lakes%lake_mask, &
             !         rt_domain(did)%overland%control%infiltration_excess, rt_domain(did)%overland%properties%retention_depth,rt_domain(did)%overland%properties%roughness, &
@@ -1315,7 +1325,8 @@ subroutine OverlandRouting_drv(did)
             rt_domain(did)%ixrt, &
             rt_domain(did)%jxrt, &
             rt_domain(did)%q_sfcflx_x, &
-            rt_domain(did)%q_sfcflx_y &
+            rt_domain(did)%q_sfcflx_y, &
+            rt_domain(did)%QSTRMVOLRT_ACC &
             )
         ! ADCHANGE: If overland routing is called, INFXSUBRT is moved to SFCHEADSUBRT, so
         !           zeroing out just in case
