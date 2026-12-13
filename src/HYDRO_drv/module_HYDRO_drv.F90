@@ -94,7 +94,9 @@ contains
         call mpp_land_bcast_int1(rst_out)
 #endif
         if(rst_out .gt. 0) then
+#ifdef _OPENMP_GPU
             call sync_agg_diag_to_host(did)
+#endif
             write(6,*) "yw check output restart at ",nlst(did)%olddate(1:16)
 #ifdef MPP_LAND
             if(nlst(did)%rst_bi_out .eq. 1) then
@@ -251,7 +253,9 @@ contains
             ! groundwater output.  Refresh the host mirrors only when those
             ! outputs are actually requested.
             if(nlst(did)%RTOUT_DOMAIN .eq. 1 .or. nlst(did)%output_gw .ne. 0) then
+#ifdef _OPENMP_GPU
                 call sync_agg_diag_to_host(did)
+#endif
             endif
 
             if(nlst(did)%RTOUT_DOMAIN       .eq. 1 .and. &
