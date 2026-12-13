@@ -693,6 +693,10 @@ END SUBROUTINE SUBMUSKINGCUNGE
         integer(kind=int64), allocatable :: ch_netlnk_l(:)
         real, allocatable :: qlakei8_l(:), qlakeo_l(:)
         real(8), allocatable :: qllake8_l(:)
+        ! Dependency chain used to keep the asynchronous target tasks of one
+        ! channel sub-step strictly ordered without a host synchronization
+        ! between every kernel.
+        integer :: gpu_chain
 #endif
 
         gpu_ok = (NLAKES == 0) .and. (gwBaseSwCRT /= 3)
@@ -974,7 +978,7 @@ END SUBROUTINE SUBMUSKINGCUNGE
             DT_STEPS = INT(DT/DTCT)
             ! One reset kernel instead of two: QSUM/QSUM8/QLateral and the
             ! lake accumulators have no cross-dependency.
-            !$omp target teams distribute parallel do if(gpu_ok)
+            !$omp target teams distribute parallel do if(gpu_ok) nowait depend(out: gpu_chain)
             do i = 1,max(NLINKS,NLAKES)
                if (i .le. NLINKS) then
                   QSUM(i) = 0.0
@@ -987,7 +991,7 @@ END SUBROUTINE SUBMUSKINGCUNGE
                endif
             enddo
 
-            !$omp target teams distribute parallel do private(i) if(gpu_ok)
+            !$omp target teams distribute parallel do private(i) if(gpu_ok) nowait depend(inout: gpu_chain)
 #ifdef MPP_LAND
             do iyw = 1,yw_MPP_NLINKS
                i = nlinks_index(iyw)
@@ -1008,6 +1012,7 @@ END SUBROUTINE SUBMUSKINGCUNGE
 
 #ifdef MPP_LAND
             if (numprocs > 1) then
+               !$omp taskwait
                !$omp target update from(QLateral)
             endif
             call MPP_CHANNEL_COM_REAL(Link_location,ixrt,jxrt,QLateral,NLINKS,99)
@@ -1016,7 +1021,7 @@ END SUBROUTINE SUBMUSKINGCUNGE
             endif
 #endif
 
-            !$omp target teams distribute parallel do private(karea,kh,kz,kwp,kslope,kconv,i) if(gpu_ok)
+            !$omp target teams distribute parallel do private(karea,kh,kz,kwp,kslope,kconv,i) if(gpu_ok) nowait depend(inout: gpu_chain)
 #ifdef MPP_LAND
             do iyw = 1,yw_MPP_NLINKS
                i = nlinks_index(iyw)
@@ -1054,6 +1059,7 @@ END SUBROUTINE SUBMUSKINGCUNGE
 
 #ifdef MPP_LAND
             if (numprocs > 1) then
+               !$omp taskwait
                !$omp target update from(qlink1_l)
             endif
             call MPP_CHANNEL_COM_REAL(Link_location,ixrt,jxrt,qlink1_l,NLINKS,99)
@@ -1062,7 +1068,7 @@ END SUBROUTINE SUBMUSKINGCUNGE
             endif
 #endif
 
-            !$omp target teams distribute parallel do private(i) if(gpu_ok)
+            !$omp target teams distribute parallel do private(i) if(gpu_ok) nowait depend(inout: gpu_chain)
 #ifdef MPP_LAND
             do iyw = 1,yw_MPP_NLINKS
                i = nlinks_index(iyw)
@@ -1077,6 +1083,7 @@ END SUBROUTINE SUBMUSKINGCUNGE
 
 #ifdef MPP_LAND
             if (numprocs > 1) then
+               !$omp taskwait
                !$omp target update from(QSUM8)
             endif
             call MPP_CHANNEL_COM_REAL8(Link_location,ixrt,jxrt,qsum8,NLINKS,0)
@@ -1085,12 +1092,12 @@ END SUBROUTINE SUBMUSKINGCUNGE
             endif
 #endif
 
-            !$omp target teams distribute parallel do if(gpu_ok)
+            !$omp target teams distribute parallel do if(gpu_ok) nowait depend(inout: gpu_chain)
             do i = 1,NLINKS
                QSUM(i) = real(QSUM8(i),4)
             enddo
 
-            !$omp target teams distribute parallel do private(i) if(gpu_ok)
+            !$omp target teams distribute parallel do private(i) if(gpu_ok) nowait depend(inout: gpu_chain)
 #ifdef MPP_LAND
             do iyw = 1,yw_MPP_NLINKS
                i = nlinks_index(iyw)
@@ -1103,6 +1110,7 @@ END SUBROUTINE SUBMUSKINGCUNGE
 
 #ifdef MPP_LAND
             if (numprocs > 1) then
+               !$omp taskwait
                !$omp target update from(QSUM)
             endif
             call MPP_CHANNEL_COM_REAL(Link_location,ixrt,jxrt,qsum,NLINKS,99)
@@ -1112,7 +1120,7 @@ END SUBROUTINE SUBMUSKINGCUNGE
 #endif
 
             flag = 99
-            !$omp target teams distribute parallel do private(i) reduction(min:flag) if(gpu_ok)
+            !$omp target teams distribute parallel do private(i) reduction(min:flag) if(gpu_ok) nowait depend(inout: gpu_chain)
 #ifdef MPP_LAND
             do iyw = 1,yw_MPP_NLINKS
                i = nlinks_index(iyw)
@@ -1124,6 +1132,11 @@ END SUBROUTINE SUBMUSKINGCUNGE
                   flag = -99
                endif
             enddo
+            ! One host wait per channel sub-step: all asynchronous kernels
+            ! above (including the Courant reduction) must be complete before
+            ! the host inspects FLAG.  The dependency chain keeps the target
+            ! tasks ordered even if the runtime uses multiple streams.
+            !$omp taskwait
 #ifdef MPP_LAND
             call mpp_same_int1(flag)
 #endif
@@ -1148,7 +1161,7 @@ END SUBROUTINE SUBMUSKINGCUNGE
                endif
             endif
 
-            !$omp target teams distribute parallel do private(h_area,h_hl,h_hu,h_hr,h_hrold,h_fl,h_fr,h_err,h_test,h_iter,i) if(gpu_ok)
+            !$omp target teams distribute parallel do private(h_area,h_hl,h_hu,h_hr,h_hrold,h_fl,h_fr,h_err,h_test,h_iter,i) if(gpu_ok) nowait depend(inout: gpu_chain)
 #ifdef MPP_LAND
             do iyw = 1,yw_MPP_NLINKS
                i = nlinks_index(iyw)
@@ -1233,6 +1246,7 @@ END SUBROUTINE SUBMUSKINGCUNGE
 
 #ifdef MPP_LAND
             if (numprocs > 1) then
+               !$omp taskwait
                !$omp target update from(CVOLTMP,CD,HLINKTMP)
             endif
             call MPP_CHANNEL_COM_REAL(Link_location,ixrt,jxrt,CVOLTMP,NLINKS,99)
@@ -1243,7 +1257,7 @@ END SUBROUTINE SUBMUSKINGCUNGE
             endif
 #endif
 
-            !$omp target teams distribute parallel do private(karea,kh,kz,kwp,kslope,kconv,i) if(gpu_ok)
+            !$omp target teams distribute parallel do private(karea,kh,kz,kwp,kslope,kconv,i) if(gpu_ok) nowait depend(inout: gpu_chain)
 #ifdef MPP_LAND
             do iyw = 1,yw_MPP_NLINKS
                i = nlinks_index(iyw)
@@ -1277,6 +1291,7 @@ END SUBROUTINE SUBMUSKINGCUNGE
 
 #ifdef MPP_LAND
             if (numprocs > 1) then
+               !$omp taskwait
                !$omp target update from(qlink1_l)
             endif
             call MPP_CHANNEL_COM_REAL(Link_location,ixrt,jxrt,qlink1_l,NLINKS,99)
@@ -1288,6 +1303,10 @@ END SUBROUTINE SUBMUSKINGCUNGE
             KRT = KRT + 1
             if(KRT .eq. DT_STEPS) exit crnt_gpu
          enddo crnt_gpu
+
+         ! Drain the last sub-step's asynchronous kernels before the final
+         ! copy back and the implicit end-of-data synchronization.
+         !$omp taskwait
 
          !$omp target teams distribute parallel do if(gpu_ok)
          do i = 1,NLINKS
