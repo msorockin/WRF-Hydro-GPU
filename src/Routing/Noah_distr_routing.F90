@@ -1483,6 +1483,13 @@ subroutine disaggregateDomain_gpu(IX, JX, NSOIL, IXRT, JXRT, AGGFACTRT, &
                         endif
                      endif
                   enddo
+                  do krt=1,NSOIL
+                     if (SMCRT(ixxrt,jyyrt,krt) .le. 0. .and. &
+                         ABS(SMC(i,j,krt)-SICE(i,j,krt)) .le. 0.00001) then
+                        SMCRT(ixxrt,jyyrt,krt) = 0.001
+                        SICE(i,j,krt) = SMC(i,j,krt)
+                     endif
+                  enddo
                   smscalefact = (SMCRT(ixxrt,jyyrt,NSOIL) - SMCREFRT(ixxrt,jyyrt,NSOIL)) / &
                                 (SMCMAXRT(ixxrt,jyyrt,NSOIL) - SMCREFRT(ixxrt,jyyrt,NSOIL))
                   smscalefact = max(0., smscalefact)
@@ -1574,6 +1581,12 @@ subroutine disaggregateDomain_gpu(IX, JX, NSOIL, IXRT, JXRT, AGGFACTRT, &
                      endif
                   endif
                enddo
+               do krt=1,NSOIL
+                  if (SMCRT(ixxrt,jyyrt,krt) .le. 0. .and. &
+                      ABS(SMC(i,j,krt)-SICE(i,j,krt)) .le. 0.00001) then
+                     SMCRT(ixxrt,jyyrt,krt) = 0.001
+                  endif
+               enddo
                smscalefact = (SMCRT(ixxrt,jyyrt,NSOIL) - SMCREFRT(ixxrt,jyyrt,NSOIL)) / &
                              (SMCMAXRT(ixxrt,jyyrt,NSOIL) - SMCREFRT(ixxrt,jyyrt,NSOIL))
                smscalefact = max(0., smscalefact)
@@ -1583,6 +1596,18 @@ subroutine disaggregateDomain_gpu(IX, JX, NSOIL, IXRT, JXRT, AGGFACTRT, &
                if (VEGTYP(i,j) .eq. iswater .and. CH_NETRT(ixxrt,jyyrt) .le. 0) &
                   LAKE_MSKRT(ixxrt,jyyrt) = -9999
                soiltypRT(ixxrt,jyyrt) = soiltyp(i,j)
+      enddo
+   enddo
+
+   !$omp target teams distribute parallel do collapse(3)
+   do krt=1,NSOIL
+      do j=1,JX
+         do i=1,IX
+            if (SH2OX(i,j,krt) .le. 0. .and. &
+                ABS(SMC(i,j,krt)-SICE(i,j,krt)) .le. 0.00001) then
+               SICE(i,j,krt) = SMC(i,j,krt)
+            endif
+         enddo
       enddo
    enddo
 
