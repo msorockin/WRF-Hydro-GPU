@@ -687,7 +687,6 @@ END SUBROUTINE SUBMUSKINGCUNGE
 
         logical :: gpu_ok
         logical, intent(in) :: qstrm_on_device
-        integer :: kivva_opt
         real :: h_area, h_hl, h_hu, h_hr, h_hrold, h_fl, h_fr, h_err, h_test
         integer :: h_iter
 #ifdef _OPENMP_GPU
@@ -704,7 +703,6 @@ END SUBROUTINE SUBMUSKINGCUNGE
 #endif
 
         gpu_ok = (NLAKES == 0) .and. (gwBaseSwCRT /= 3)
-        kivva_opt = nlst(did)%kivva_channel_option
 
         ! Heap-allocate the large local work arrays.  Automatic stack arrays
         ! can overlap in the OpenMP present table at high link counts.
@@ -1015,32 +1013,14 @@ END SUBROUTINE SUBMUSKINGCUNGE
                endif
             enddo
 
-            !$omp target teams distribute parallel do private(karea,kh,kz,kwp,kslope,kconv,i) if(gpu_ok) nowait depend(inout: gpu_chain)
+            !$omp target teams distribute parallel do private(i) if(gpu_ok) nowait depend(inout: gpu_chain)
             do iyw = 1,yw_MPP_NLINKS
                i = nlinks_index(iyw)
                if (TYPEL(i) .eq. 0 .AND. HLINKTMP(FROM_NODE(i)) .gt. RETDEP_CHAN) then
                   if(from_node(i) .ne. to_node(i) .and. (to_node(i) .gt. 0) .and. (from_node(i) .gt. 0)) then
-                     if (kivva_opt .eq. 1) then
-                        karea = CVOLTMP(i)/max(CHANLEN(i),1.e-8)
-                        kh = HLINKTMP(FROM_NODE(i))
-                        kz = 1.0/max(ChSSlp(i),1.e-8)
-                        kwp = Bw(i) + 2.0*kh*sqrt(1.0 + kz*kz)
-                        kslope = abs(ZELEV(FROM_NODE(i)) - ZELEV(TO_NODE(i))) &
-                                 /max(CHANLEN(i),1.e-8)
-                        kslope = max(kslope,1.e-6)
-                        if ((karea .gt. 1.e-8) .and. (kwp .gt. 1.e-8)) then
-                           kconv = sqrt(kslope)/max(MannN(i),1.e-4) &
-                                   /max(CHANLEN(i),1.e-8) &
-                                   * (karea/kwp)**(2.0/3.0)
-                        else
-                           kconv = 0.0
-                        endif
-                        qlink1_l(i) = CVOLTMP(i)*kconv
-                     else
                         qlink1_l(i)=DIFFUSION(i,ZELEV(FROM_NODE(i)),ZELEV(TO_NODE(i)), &
                            HLINKTMP(FROM_NODE(i)),HLINKTMP(TO_NODE(i)), &
                            CHANLEN(i), MannN(i), Bw(i), ChSSlp(i))
-                     endif
                   endif
                else
                   qlink1_l(i) = 0.
@@ -1052,7 +1032,7 @@ END SUBROUTINE SUBMUSKINGCUNGE
             !$omp target update to(qlink1_l)
             else
 #endif
-            !$omp target teams distribute parallel do private(i,karea,kh,kz,kwp,kslope,kconv) if(gpu_ok) nowait depend(out: gpu_chain)
+            !$omp target teams distribute parallel do private(i) if(gpu_ok) nowait depend(out: gpu_chain)
             do i = 1,max(NLINKS,NLAKES)
                if (i .le. NLINKS) then
                   QSUM(i) = 0.0
@@ -1060,27 +1040,9 @@ END SUBROUTINE SUBMUSKINGCUNGE
                   QLateral(i) = 0.0
                   if (TYPEL(i) .eq. 0 .AND. HLINKTMP(FROM_NODE(i)) .gt. RETDEP_CHAN) then
                      if(from_node(i) .ne. to_node(i) .and. (to_node(i) .gt. 0) .and. (from_node(i) .gt. 0)) then
-                        if (kivva_opt .eq. 1) then
-                           karea = CVOLTMP(i)/max(CHANLEN(i),1.e-8)
-                           kh = HLINKTMP(FROM_NODE(i))
-                           kz = 1.0/max(ChSSlp(i),1.e-8)
-                           kwp = Bw(i) + 2.0*kh*sqrt(1.0 + kz*kz)
-                           kslope = abs(ZELEV(FROM_NODE(i)) - ZELEV(TO_NODE(i))) &
-                                    /max(CHANLEN(i),1.e-8)
-                           kslope = max(kslope,1.e-6)
-                           if ((karea .gt. 1.e-8) .and. (kwp .gt. 1.e-8)) then
-                              kconv = sqrt(kslope)/max(MannN(i),1.e-4) &
-                                      /max(CHANLEN(i),1.e-8) &
-                                      * (karea/kwp)**(2.0/3.0)
-                           else
-                              kconv = 0.0
-                           endif
-                           qlink1_l(i) = CVOLTMP(i)*kconv
-                        else
                            qlink1_l(i)=DIFFUSION(i,ZELEV(FROM_NODE(i)),ZELEV(TO_NODE(i)), &
                               HLINKTMP(FROM_NODE(i)),HLINKTMP(TO_NODE(i)), &
                               CHANLEN(i), MannN(i), Bw(i), ChSSlp(i))
-                        endif
                      endif
                   else
                      qlink1_l(i) = 0.
@@ -1308,7 +1270,7 @@ END SUBROUTINE SUBMUSKINGCUNGE
          !$omp taskwait
 
          ! Compute the end-of-hour flux once, after the final head update.
-         !$omp target teams distribute parallel do private(karea,kh,kz,kwp,kslope,kconv,i) if(gpu_ok)
+         !$omp target teams distribute parallel do private(i) if(gpu_ok)
 #ifdef MPP_LAND
          do iyw = 1,yw_MPP_NLINKS
             i = nlinks_index(iyw)
@@ -1316,27 +1278,9 @@ END SUBROUTINE SUBMUSKINGCUNGE
          do i = 1,NLINKS
 #endif
             if(TYPEL(i) == 0) then
-               if (kivva_opt .eq. 1) then
-                  karea = CVOLTMP(i)/max(CHANLEN(i),1.e-8)
-                  kh = HLINKTMP(FROM_NODE(i))
-                  kz = 1.0/max(ChSSlp(i),1.e-8)
-                  kwp = Bw(i) + 2.0*kh*sqrt(1.0 + kz*kz)
-                  kslope = abs(ZELEV(FROM_NODE(i)) - ZELEV(TO_NODE(i))) &
-                           /max(CHANLEN(i),1.e-8)
-                  kslope = max(kslope,1.e-6)
-                  if ((karea .gt. 1.e-8) .and. (kwp .gt. 1.e-8)) then
-                     kconv = sqrt(kslope)/max(MannN(i),1.e-4) &
-                             /max(CHANLEN(i),1.e-8) &
-                             * (karea/kwp)**(2.0/3.0)
-                  else
-                     kconv = 0.0
-                  endif
-                  qlink1_l(i) = CVOLTMP(i)*kconv
-               else
                   qlink1_l(i)=DIFFUSION(i,ZELEV(FROM_NODE(i)),ZELEV(TO_NODE(i)), &
                      HLINKTMP(FROM_NODE(i)),HLINKTMP(TO_NODE(i)), &
                      CHANLEN(i), MannN(i), Bw(i), ChSSlp(i))
-               endif
             endif
          enddo
 

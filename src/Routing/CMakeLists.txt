@@ -12,6 +12,7 @@ add_library(hydro_routing STATIC
         module_NWM_io.F90
         module_reservoir_routing.F90
         module_RT.F90
+        module_routing_gpu_persistent.F90
         Noah_distr_routing.F90
         Noah_distr_routing_overland.F90
         Noah_distr_routing_subsurface.F90
