@@ -8,12 +8,51 @@ Offloads Noah-MP column physics, disaggregation/aggregation, subsurface routing,
 
 ## Requirements & Build
 
-* **Compiler:** NVIDIA HPC SDK (`nvfortran 25.9` tested) with CUDA (`12.9` tested) and MPI + NetCDF/HDF5.
+* **Compiler:** NVIDIA HPC SDK (`nvfortran 25.9` tested) with CUDA (`12.9` tested) and MPI + NetCDF/HDF5 built with `nvfortran`.
 * **GPU architecture flag:** `CMakeLists.txt` currently sets `-gpu=cc86,cuda12.9 -Mnofma` (tuned for RTX 3090 / Ampere).
   Before building on another GPU, update `cc86` in `CMakeLists.txt` to match your hardware (e.g., `cc80` for A100, `cc89` for RTX 4090, `cc90` for H100).
 * **Build modes:**
-  * **GPU build:** configure with `-DWRF_HYDRO_OPENMP_GPU=1` (also tested with `SPATIAL_SOIL=1`). Links `-lcuda` for `cuCtxSetLimit` (512 MB device heap for Noah-MP automatic arrays).
+  * **GPU build:** configure with `-DWRF_HYDRO_OPENMP_GPU=1` (also tested with `-DSPATIAL_SOIL=1`). Links `-lcuda` for `cuCtxSetLimit` (512 MB device heap for Noah-MP automatic arrays).
   * **CPU-only build:** configure with `-DWRF_HYDRO_OPENMP_GPU=0` (compiles and links without GPU offload).
+
+### Build (GPU)
+
+If a Conda environment is active, deactivate it first (`conda deactivate`) so its `nc-config` / MPI libraries do not shadow NVHPC. Ensure the NVHPC MPI wrappers (`mpicc`, `mpif90`) are on `PATH`, then:
+
+```bash
+git clone https://github.com/msorockin/WRF-Hydro-GPU.git
+cd WRF-Hydro-GPU
+
+cmake -B build_nvhpc_omp_gpu \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_C_COMPILER=mpicc \
+  -DCMAKE_Fortran_COMPILER=mpif90 \
+  -DSPATIAL_SOIL=1 \
+  -DWRF_HYDRO_OPENMP_GPU=1
+
+cmake --build build_nvhpc_omp_gpu -j8
+```
+
+The executable is placed in `build_nvhpc_omp_gpu/Run/wrf_hydro.exe`.
+
+If `netcdf-fortran` was built separately with `nvfortran` (instead of a system `gfortran` package), pass the NetCDF paths explicitly:
+
+```bash
+cmake -B build_nvhpc_omp_gpu \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_C_COMPILER=mpicc \
+  -DCMAKE_Fortran_COMPILER=mpif90 \
+  -DNETCDF_CONFIG_EXE=$(which nc-config) \
+  -DNETCDF_INCLUDES_F77=<NETCDF_FORTRAN_DIR>/include \
+  -DNETCDF_INCLUDES_F90=<NETCDF_FORTRAN_DIR>/include \
+  -DNETCDF_MODULES=<NETCDF_FORTRAN_DIR>/include \
+  -DNETCDF_LIBRARIES_F77=<NETCDF_FORTRAN_DIR>/lib/libnetcdff.so \
+  -DNETCDF_LIBRARIES_F90=<NETCDF_FORTRAN_DIR>/lib/libnetcdff.so \
+  -DSPATIAL_SOIL=1 \
+  -DWRF_HYDRO_OPENMP_GPU=1
+```
+
+For a **CPU-only build**, replace `-DWRF_HYDRO_OPENMP_GPU=1` with `-DWRF_HYDRO_OPENMP_GPU=0`.
 
 > **Note on sharing binaries:** A compiled `wrf_hydro.exe` is dynamically linked against the local NVHPC, CUDA, MPI, and NetCDF libraries and targets a specific `ccXX` architecture. Rebuilding from source on the target machine is strongly recommended.
 
