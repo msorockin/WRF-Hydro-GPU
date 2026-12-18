@@ -12,8 +12,8 @@ Offloads Noah-MP column physics, disaggregation/aggregation, subsurface routing,
 * **GPU architecture flag:** `CMakeLists.txt` currently sets `-gpu=cc86,cuda12.9 -Mnofma` (tuned for RTX 3090 / Ampere).
   Before building on another GPU, update `cc86` in `CMakeLists.txt` to match your hardware (e.g., `cc80` for A100, `cc89` for RTX 4090, `cc90` for H100).
 * **Build modes:**
-  * **GPU build:** configure with `-DOPENMP_GPU=1` (also tested with `SPATIAL_SOIL=1`). Links `-lcuda` for `cuCtxSetLimit` (512 MB device heap for Noah-MP automatic arrays).
-  * **CPU-only build:** configure with `-DOPENMP_GPU=0` (compiles and links without GPU offload).
+  * **GPU build:** configure with `-DWRF_HYDRO_OPENMP_GPU=1` (also tested with `SPATIAL_SOIL=1`). Links `-lcuda` for `cuCtxSetLimit` (512 MB device heap for Noah-MP automatic arrays).
+  * **CPU-only build:** configure with `-DWRF_HYDRO_OPENMP_GPU=0` (compiles and links without GPU offload).
 
 > **Note on sharing binaries:** A compiled `wrf_hydro.exe` is dynamically linked against the local NVHPC, CUDA, MPI, and NetCDF libraries and targets a specific `ccXX` architecture. Rebuilding from source on the target machine is strongly recommended.
 
