@@ -88,7 +88,7 @@ When reporting a bug or numerical discrepancy, please include:
 1. Git commit hash (`git rev-parse --short HEAD`)
 2. GPU model, NVIDIA driver version, and `nvfortran --version`
 3. `namelist.hrldas` and `hydro.namelist`
-4. Comparison against `OMP_TARGET_OFFLOAD=DISABLED` (or `OPENMP_GPU=0`) on `frxst_pts_out.txt`, `LDASOUT`, or `HYDRO_RST`
+4. Comparison against `OMP_TARGET_OFFLOAD=DISABLED` (or `WRF_HYDRO_OPENMP_GPU=0`) on `frxst_pts_out.txt`, `LDASOUT`, or `HYDRO_RST`
 
 ## Upstream & License
 
