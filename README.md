@@ -1,39 +1,95 @@
-#  WRF-Hydro® <img src=".github/images/wrf_hydro_symbol_logo_2017_09.png" width=100 align="left" />
+# WRF-Hydro-GPU
 
-[![Build Status](https://github.com/NCAR/wrf_hydro_nwm_public/actions/workflows/test-pr.yml/badge.svg?branch=main)](https://github.com/NCAR/wrf_hydro_nwm_public/actions/workflows/test-pr.yml)
-[![Doc Build Status](https://readthedocs.org/projects/wrf-hydro/badge/?version=latest&style=flat)](https://wrf-hydro.readthedocs.io)
-[![Release](https://img.shields.io/github/release/NCAR/wrf_hydro_nwm_public.svg)](https://github.com/NCAR/wrf_hydro_nwm_public/releases/latest)
-[![DOI](https://zenodo.org/badge/121802384.svg)](https://zenodo.org/badge/latestdoi/121802384)
+Experimental OpenMP target offload (`!$omp target`) GPU port of [NCAR/wrf\_hydro\_nwm\_public](https://www.google.com/search?q=https%3A%2F%2Fgithub.com%2FNCAR%2Fwrf_hydro_nwm_public) **v5.4.0** (branched from upstream `main` at commit `cbefd639`).
 
-## Description
-This is the code repository for [WRF-Hydro®](https://ral.ucar.edu/projects/wrf_hydro).
+Offloads Noah-MP column physics, disaggregation/aggregation, subsurface routing, overland routing (`rt_option = 1`), groundwater bucket baseflow, and diffusive-wave channel routing (`channel_option = 3`) with persistent device state.
 
-WRF-Hydro is a community modeling system and framework for hydrologic modeling and model coupling.  In 2016 a configuration of WRF-Hydro was implemented as the [National Water Model](http://water.noaa.gov/about/nwm) (NWM) for the continental United States.
+> **Status:** Research prototype verified end-to-end on our offline configuration (Noah-MP + `rt_option = 1` + `channel_option = 3` + `GWBASESWCRT = 1`, `NLAKES = 0`). See the [Testing Matrix](#testing-matrix--priority-areas-for-bug-hunting) below for supported and untested options.
 
-## Documentation
-Documentation is available at [wrf-hydro.readthedocs.io](https://wrf-hydro.readthedocs.io) with further guides available at our [project website](https://ral.ucar.edu/projects/wrf_hydro/technical-description-user-guide). For getting started see the [dependencies](https://wrf-hydro.readthedocs.io/en/latest/model-code-config.html#requirements) and [build instructions](https://wrf-hydro.readthedocs.io/en/latest/model-code-config.html#cmake-build) in the documentation.
+## Requirements & Build
 
-## Resources and Support
-For news and updates regarding the WRF-Hydro project please subscribe to our [email list](https://ral.ucar.edu/projects/wrf_hydro/subscribe).
+* **Compiler:** NVIDIA HPC SDK (`nvfortran 25.9` tested) with CUDA (`12.9` tested) and MPI + NetCDF/HDF5.
+* **GPU architecture flag:** `CMakeLists.txt` currently sets `-gpu=cc86,cuda12.9 -Mnofma` (tuned for RTX 3090 / Ampere).
+  Before building on another GPU, update `cc86` in `CMakeLists.txt` to match your hardware (e.g., `cc80` for A100, `cc89` for RTX 4090, `cc90` for H100).
+* **Build modes:**
+  * **GPU build:** configure with `-DOPENMP_GPU=1` (also tested with `SPATIAL_SOIL=1`). Links `-lcuda` for `cuCtxSetLimit` (512 MB device heap for Noah-MP automatic arrays).
+  * **CPU-only build:** configure with `-DOPENMP_GPU=0` (compiles and links without GPU offload).
 
-For user support and general inquiries please use our [contact form](https://ral.ucar.edu/projects/wrf_hydro/contact).
+> **Note on sharing binaries:** A compiled `wrf_hydro.exe` is dynamically linked against the local NVHPC, CUDA, MPI, and NetCDF libraries and targets a specific `ccXX` architecture. Rebuilding from source on the target machine is strongly recommended.
 
-If you have found a bug or would like to propose changes to the model code please refer to our [contributing guidelines](.github/CONTRIBUTING.md).
+## Running
 
-## Contributions
-For more information on how to contribute to this project please refer to our [contributing guidelines](.github/CONTRIBUTING.md).
+Verified single-GPU execution mode:
 
-## License
-The license and terms of use for this software can be found [here](LICENSE.txt).
-The Crocus snowpack module and related files are from the SURFEX surface model developed by Météo-France, the French national meteorological service.
-These files are under the [CeCILL-C](http://www.cecill.info/licences/Licence_CeCILL-C_V1-en.html) license.
+```bash
+export OMP_TARGET_OFFLOAD=MANDATORY
+export OMP_NUM_THREADS=1
+mpiexec -np 1 ./wrf_hydro.exe
+```
 
-## Acknowledgements
-Funding support for the development and application of the WRF-Hydro system has been provided by:
-- The National Science Foundation and the National Center for Atmospheric Research
-- The National Oceanic and Atmospheric Administration (NOAA) Office of Water Prediction (OWP)
-- The U.S. National Weather Service (NWS)
-- The U.S. Department of Energy (DOE)
-- The Colorado Water Conservation Board
-- Baron Advanced Meteorological Services
-- National Aeronautics and Space Administration (NASA)
+To verify against CPU execution using the same GPU-compiled binary (host fallback):
+
+```bash
+export OMP_TARGET_OFFLOAD=DISABLED
+export OMP_NUM_THREADS=1
+mpiexec -np 1 ./wrf_hydro.exe
+```
+
+## Verified Reference Performance
+
+Reference case: Pripyat basin (`161×163` LSM columns, `1610×1630` 300 m routing grid, `78,646` channel links, `2,650` GW buckets).
+
+### GPU Benchmarks (1× NVIDIA RTX 3090, driver `550.144.03`, `nvfortran 25.9`, `np = 1`)
+
+| Benchmark | Wall time | Rate | Parity |
+| --- | --- | --- | --- |
+| 30-day January | 41.1 s | 1.37 s/day | Bit-for-bit (`frxst`, `LDASOUT`, `HYDRO_RST`) |
+| 30-day spring flood | 68.2 s | 2.27 s/day | Bit-for-bit |
+| 730-day (2-year) run (baseline) | 18.0 min | 1.48 s/day | Bit-for-bit (`frxst`, `LDASOUT`, `HYDRO_RST`, `RESTART`) |
+| 730-day (2-year) run (`MannN × 4`) | 16.0 min | 1.31 s/day | Verified vs. original 36-core CPU (`r = 0.99998`, `max\|ΔQ\| = 2.3%`) |
+| 15+15 day restart A/B | — | — | Bit-for-bit |
+
+### CPU vs. GPU Comparison (730-day Pripyat Run)
+
+| Hardware / Configuration | Wall time | Rate | Speedup (RTX 3090) |
+| --- | --- | --- | --- |
+| **1× RTX 3090 GPU** (`np = 1`, reduced I/O, `MannN × 4`) | **16.0 min** (958 s) | **1.31 s/day** | **1.0× (ref)** |
+| **40-core CPU workstation** (`mpirun -np 36`, original CPU build, identical `MannN × 4` config) | 2.76 h (9,937 s) | 13.6 s/day | **~10.4×** |
+| **1× RTX 3090 GPU** (`np = 1`, reduced I/O, baseline) | **18.0 min** (1,080 s) | **1.48 s/day** | **1.0× (ref)** |
+| **40-core CPU workstation** (`mpirun -np 36`, reduced I/O, standard `MannN`*) | 2.67–2.74 h (9,627–9,866 s) | 13.2–13.5 s/day | **~9.0×** |
+| **40-core CPU workstation** (`mpirun -np 36`, identical `base_spin1y` tables, full I/O) | 4.62 h (16,634 s) | 22.8 s/day | **~15.4×** |
+| **1-core CPU** (`OMP_TARGET_OFFLOAD=DISABLED`, 5-day measured: 1,232 s) | ~50 h (extrapolated) | 246.4 s/day | **~166×** |
+
+*\*Higher channel Manning's `n` lowers channel velocities and reduces adaptive Courant sub-stepping, speeding up both CPU and GPU runs.*
+
+## Testing Matrix & Priority Areas for Bug Hunting
+
+### Verified end-to-end
+
+* Single rank (`mpiexec -np 1`, `OMP_NUM_THREADS=1`)
+* `channel_option = 3` (diffusive wave)
+* `OVRTSWCRT = 1`, `rt_option = 1`, `SUBRTSWCRT = 1`
+* `NLAKES = 0`, `GWBASESWCRT = 1`, `UDMP_OPT = 0`
+* `RUNOFF_OPTION = 3`, `SPATIAL_SOIL = 1`
+* Restart write/read continuity
+
+### Guarded / implemented, not yet end-to-end tested (please test!)
+
+* Multi-rank MPI (`numprocs > 1`)
+* Alternative Noah-MP runoff schemes (`RUNOFF_OPTION = 1` SIMGM, `RUNOFF_OPTION = 5` MMF `WTABLE`)
+* Lakes enabled (`NLAKES > 0`)
+* 2D overland routing (`rt_option = 2`), `GWBASESWCRT = 3`, `UDMP_OPT = 1`
+* Other domains, forcing datasets, and GPU architectures (`cc80`, `cc89`, `cc90`)
+
+## Reporting Issues
+
+When reporting a bug or numerical discrepancy, please include:
+
+1. Git commit hash (`git rev-parse --short HEAD`)
+2. GPU model, NVIDIA driver version, and `nvfortran --version`
+3. `namelist.hrldas` and `hydro.namelist`
+4. Comparison against `OMP_TARGET_OFFLOAD=DISABLED` (or `OPENMP_GPU=0`) on `frxst_pts_out.txt`, `LDASOUT`, or `HYDRO_RST`
+
+## Upstream & License
+
+This repository is based on [NCAR/wrf\_hydro\_nwm\_public](https://www.google.com/search?q=https%3A%2F%2Fgithub.com%2FNCAR%2Fwrf_hydro_nwm_public) **v5.4.0** (upstream `main` commit `cbefd639`). Original WRF-Hydro documentation and acknowledgements are preserved in [README\_UPSTREAM.md](https://www.google.com/search?q=README_UPSTREAM.md), and the original license terms remain in [LICENSE.txt](https://www.google.com/search?q=LICENSE.txt).
