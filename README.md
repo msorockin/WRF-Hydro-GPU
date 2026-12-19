@@ -133,4 +133,4 @@ When reporting a bug or numerical discrepancy, please include:
 
 ## Upstream & License
 
-This repository is based on [NCAR/wrf_hydro_nwm_public](https://github.com/NCAR/wrf_hydro_nwm_public) **v5.4.0** (upstream `main` commit `cbefd639`). Original WRF-Hydro documentation and acknowledgements are preserved in [README\_UPSTREAM.md](https://www.google.com/search?q=README_UPSTREAM.md), and the original license terms remain in [LICENSE.txt](https://www.google.com/search?q=LICENSE.txt).
+This repository is based on [NCAR/wrf_hydro_nwm_public](https://github.com/NCAR/wrf_hydro_nwm_public) **v5.4.0** (upstream `main` commit `cbefd639`). Original WRF-Hydro documentation and acknowledgements are preserved in [README\_UPSTREAM.md](README_UPSTREAM.md), and the original license terms remain in [LICENSE.txt](LICENSE.txt).
