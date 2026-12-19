@@ -1,6 +1,6 @@
 # WRF-Hydro-GPU
 
-[DOI](https://www.google.com/search?q=https%3A%2F%2Fdoi.org%2F10.5281%2Fzenodo.25399590)
+[[https://zenodo.org/badge/DOI/10.5281/zenodo.25399591.svg]](https://doi.org/10.5281/zenodo.25399591)
 
 Experimental OpenMP target offload (`!$omp target`) GPU port of [NCAR/wrf_hydro_nwm_public](https://github.com/NCAR/wrf_hydro_nwm_public) **v5.4.0** (branched from upstream `main` at commit `cbefd639`).
 
