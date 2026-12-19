@@ -1,8 +1,8 @@
 # WRF-Hydro-GPU
 
-[[https://zenodo.org/badge/github/1502160343.svg]](https://doi.org/10.5281/zenodo.25399590)
+[DOI](https://www.google.com/search?q=https%3A%2F%2Fdoi.org%2F10.5281%2Fzenodo.25399590)
 
-Experimental OpenMP target offload (`!$omp target`) GPU port of [NCAR/wrf\_hydro\_nwm\_public](https://www.google.com/search?q=https%3A%2F%2Fgithub.com%2FNCAR%2Fwrf_hydro_nwm_public) **v5.4.0** (branched from upstream `main` at commit `cbefd639`).
+Experimental OpenMP target offload (`!$omp target`) GPU port of [NCAR/wrf_hydro_nwm_public](https://github.com/NCAR/wrf_hydro_nwm_public) **v5.4.0** (branched from upstream `main` at commit `cbefd639`).
 
 Offloads Noah-MP column physics, disaggregation/aggregation, subsurface routing, overland routing (`rt_option = 1`), groundwater bucket baseflow, and diffusive-wave channel routing (`channel_option = 3`) with persistent device state.
 
@@ -133,4 +133,4 @@ When reporting a bug or numerical discrepancy, please include:
 
 ## Upstream & License
 
-This repository is based on [NCAR/wrf\_hydro\_nwm\_public](https://www.google.com/search?q=https%3A%2F%2Fgithub.com%2FNCAR%2Fwrf_hydro_nwm_public) **v5.4.0** (upstream `main` commit `cbefd639`). Original WRF-Hydro documentation and acknowledgements are preserved in [README\_UPSTREAM.md](https://www.google.com/search?q=README_UPSTREAM.md), and the original license terms remain in [LICENSE.txt](https://www.google.com/search?q=LICENSE.txt).
+This repository is based on [NCAR/wrf_hydro_nwm_public](https://github.com/NCAR/wrf_hydro_nwm_public) **v5.4.0** (upstream `main` commit `cbefd639`). Original WRF-Hydro documentation and acknowledgements are preserved in [README\_UPSTREAM.md](https://www.google.com/search?q=README_UPSTREAM.md), and the original license terms remain in [LICENSE.txt](https://www.google.com/search?q=LICENSE.txt).
